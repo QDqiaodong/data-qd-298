@@ -21,10 +21,21 @@ database; another process can read views and commit ``repair`` results in the
 meantime.  Block assembly, quota accounting and the version switch happen in
 one final transaction, so a failed publish leaves the previously published
 version untouched (independently committed repairs are never rolled back).
+
+``export_ranges`` freezes the current version into a private snapshot SQLite
+database inside the caller's scratch directory before the first receiver
+callback.  Block verification, the priority knapsack selection and every
+delivered byte all read that snapshot, so another process may ``replace`` the
+archive while a receiver is paused; the export keeps emitting the frozen
+bytes while ordinary reads afterwards observe the new version.  No held view
+is created or released by an export, and the scratch directory is always
+empty again when the call returns or raises.
 """
 
 import hashlib
+import os
 import re
+import shutil
 import sqlite3
 import zlib
 from contextlib import closing, contextmanager
@@ -33,6 +44,10 @@ MAX_BLOCK = 1024 * 1024
 MAX_HOLDS = 8
 MAX_EDIT_ITEMS = 16_384
 MAX_PUBLISH_BLOCKS = 8_192
+MAX_EXPORT_REQUESTS = 28
+MAX_EXPORT_BLOCKS = 8_192
+MAX_EXPORT_ORIGINAL_BYTES = 128 * 1024 * 1024
+MAX_EXPORT_OUTPUT_BYTES = 1024 * 1024 * 1024
 NAME_RE = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 
 
@@ -590,3 +605,387 @@ class PackedStream:
                 'length=excluded.length, packed=excluded.packed',
                 (digest, expected, zlib.compress(data)))
             return True
+
+    # ------------------------------------------------------------------
+    # Priority range export with a frozen, self-contained snapshot
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _export_mask_preferred(mask_a, mask_b):
+        """Return True when ``mask_a`` wins the input-order tie-break.
+
+        The first differing *input position* (lowest bit position) decides
+        and inclusion beats exclusion there: take the lowest bit where the
+        masks differ as the pivot and prefer whichever mask contains it.
+        """
+        pivot = (mask_a ^ mask_b) & ~((mask_a ^ mask_b) - 1)
+        return bool(mask_a & pivot)
+
+    @classmethod
+    def _export_choose(cls, lengths, priorities, capacity):
+        """Solve the 0/1 knapsack with the task's three-way tie-break.
+
+        Returns the selected bit mask (bit 0 = first request).  Among all
+        selections fitting ``capacity``: maximise total priority, then
+        minimise total bytes, then prefer inclusion at the earliest input
+        position where two plans differ.
+
+        A meet-in-the-middle split (at most 14 items per half for 28
+        requests) keeps subset enumeration at 2 * 2**(n/2).  The right half
+        is sorted by bytes and reduced, per distinct byte total, to its best
+        plan under the full ordering; each left plan then finds its exact
+        right-hand partner through a binary search on the byte budget.
+        """
+        n = len(lengths)
+        split = n // 2
+
+        def enumerate_half(start, count):
+            subsets = [(0, 0, 0)]  # global-bit mask, total bytes, priority
+            for j in range(count):
+                item = start + j
+                bit = 1 << item
+                additions = []
+                for mask, total, value in subsets:
+                    new_total = total + lengths[item]
+                    if new_total <= capacity:
+                        additions.append(
+                            (mask | bit, new_total,
+                             value + priorities[item]))
+                subsets.extend(additions)
+            return subsets
+
+        left = enumerate_half(0, split)
+        right_entries = enumerate_half(split, n - split)
+
+        def half_order_key(mask):
+            # Fixed-width reversal of the right-half bits turns the
+            # "earliest differing position, inclusion wins" order into an
+            # ordinary integer order.
+            width = n - split
+            reversed_bits = 0
+            for j in range(width):
+                reversed_bits = (
+                    (reversed_bits << 1)
+                    | (1 if mask & (1 << (split + j)) else 0))
+            return reversed_bits
+
+        # Sort right plans so that, within each byte total, the best plan
+        # (priority, then half mask order) comes first.
+        right_entries.sort(
+            key=lambda entry: (entry[1], -entry[2],
+                               -half_order_key(entry[0])))
+        right_bytes_by_mask = {
+            mask: total for mask, total, _value in right_entries}
+
+        # One record per distinct right byte total.  Running champions across
+        # increasing totals can only improve on priority (their bytes never
+        # shrink); equal priority keeps the champion with the smaller byte
+        # total and, failing that, the better half mask.
+        prefix_best = []
+        champion_value = -1
+        champion_bytes = 0
+        champion_mask = 0
+        for mask, total, value in right_entries:
+            if prefix_best and prefix_best[-1][0] == total:
+                continue
+            if champion_value < 0:
+                better = True
+            elif value != champion_value:
+                better = value > champion_value
+            elif total != champion_bytes:
+                better = total < champion_bytes
+            else:
+                better = cls._export_mask_preferred(mask, champion_mask)
+            if better:
+                champion_value, champion_bytes, champion_mask = (
+                    value, total, mask)
+            prefix_best.append((total, champion_value, champion_mask))
+
+        def better_plan(mask, total, value, best):
+            if best is None:
+                return True
+            best_mask, best_bytes, best_value = best
+            if value != best_value:
+                return value > best_value
+            if total != best_bytes:
+                return total < best_bytes
+            return cls._export_mask_preferred(mask, best_mask)
+
+        chosen = None
+        for left_mask, left_bytes, left_value in left:
+            budget = capacity - left_bytes
+            lo, hi = 0, len(prefix_best)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if prefix_best[mid][0] <= budget:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            if lo == 0:
+                continue
+            _tier, right_value, right_mask = prefix_best[lo - 1]
+            mask = left_mask | right_mask
+            total = left_bytes + right_bytes_by_mask[right_mask]
+            value = left_value + right_value
+            candidate = (mask, total, value)
+            if better_plan(mask, total, value, chosen):
+                chosen = candidate
+        return 0 if chosen is None else chosen[0]
+
+    @staticmethod
+    def _export_clean_scratch(scratch):
+        """Restore the caller-provided scratch directory to empty."""
+        for entry in os.listdir(scratch):
+            path = os.path.join(scratch, entry)
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+
+    def export_ranges(self, requests, emit, *, max_output_bytes, scratch_dir):
+        """Select and deliver the highest-priority healthy byte ranges.
+
+        The current version visible when the call starts is frozen into a
+        private snapshot database inside ``scratch_dir`` before the first
+        ``emit`` callback: validation, selection and every delivered byte use
+        that snapshot, so another process may ``replace`` the archive while a
+        receiver is paused.  The scratch directory is always empty again once
+        the call returns or raises.
+        """
+        if type(requests) is not list and type(requests) is not tuple:
+            raise ValueError('requests must be a finite list or tuple')
+        if len(requests) > MAX_EXPORT_REQUESTS:
+            raise ValueError(
+                f'at most {MAX_EXPORT_REQUESTS} export requests per call')
+        if not callable(emit):
+            raise ValueError('emit must be callable')
+        if (type(max_output_bytes) is not int
+                or type(max_output_bytes) is bool
+                or not 0 <= max_output_bytes <= MAX_EXPORT_OUTPUT_BYTES):
+            raise ValueError(
+                'max_output_bytes must be an integer in [0, 1 GiB]')
+        if isinstance(scratch_dir, (bytes, bytearray)):
+            raise ValueError('scratch_dir must be a directory path')
+        try:
+            scratch = os.fspath(scratch_dir)
+        except TypeError as exc:
+            raise ValueError('scratch_dir must be a directory path') from exc
+        if type(scratch) is not str or not os.path.isdir(scratch):
+            raise ValueError('scratch_dir must be an existing directory')
+        try:
+            if os.listdir(scratch):
+                raise ValueError('scratch_dir must be empty')
+        except OSError as exc:
+            raise ValueError('scratch_dir is not usable') from exc
+
+        parsed = []
+        seen_ids = set()
+        for request in requests:
+            if type(request) is not tuple or len(request) != 4:
+                raise ValueError(
+                    'each request must be (request_id, offset, length, '
+                    'priority)')
+            request_id, offset, length, priority = request
+            if type(request_id) is not str or NAME_RE.fullmatch(
+                    request_id) is None:
+                raise ValueError(
+                    'request_id must use 1-64 ASCII letters, digits, dot, '
+                    'underscore or hyphen')
+            if request_id in seen_ids:
+                raise ValueError(f'duplicate request_id {request_id!r}')
+            if (type(offset) is not int or type(offset) is bool
+                    or offset < 0):
+                raise ValueError('offset must be a nonnegative integer')
+            if (type(length) is not int or type(length) is bool
+                    or length < 0):
+                raise ValueError('length must be a nonnegative integer')
+            if (type(priority) is not int or type(priority) is bool
+                    or not 1 <= priority <= 10 ** 9):
+                raise ValueError('priority must be an integer in [1, 1e9]')
+            seen_ids.add(request_id)
+            parsed.append((request_id, offset, length, priority))
+
+        snapshot_path = os.path.join(scratch, 'export_snapshot.db')
+        snapshot = None
+        try:
+            # One read transaction pins the current version's commitments and
+            # bodies while the private snapshot is assembled.  It ends (and
+            # releases every archive lock) before the first emit callback.
+            with self._db() as db:
+                current = db.execute(
+                    'SELECT id, size FROM versions WHERE is_current=1'
+                ).fetchone()
+                if current is None:
+                    raise CorruptBlock('current version is missing')
+                version_id, stream_size = current
+                for request_id, offset, length, _priority in parsed:
+                    if offset > stream_size or length > stream_size - offset:
+                        raise ValueError(
+                            f'request {request_id!r} exceeds the logical '
+                            'stream length')
+
+                requested_blocks = set()
+                for _request_id, offset, length, _priority in parsed:
+                    if length == 0:
+                        continue
+                    first = offset // self.block_size
+                    last = (offset + length - 1) // self.block_size
+                    requested_blocks.update(range(first, last + 1))
+
+                if len(requested_blocks) > MAX_EXPORT_BLOCKS:
+                    raise ValueError(
+                        f'an export touches at most {MAX_EXPORT_BLOCKS} '
+                        'distinct logical blocks')
+
+                commitments = {}
+                for number, block_len, digest in db.execute(
+                        'SELECT number, length, digest FROM version_blocks '
+                        'WHERE version_id=? ORDER BY number',
+                        (version_id,)):
+                    if number in requested_blocks:
+                        commitments[number] = (block_len, digest)
+                missing_commitments = requested_blocks.difference(commitments)
+                if missing_commitments:
+                    # A missing commitment is itself a broken block; the
+                    # request-level first-bad-block reporting happens below.
+                    for number in missing_commitments:
+                        commitments[number] = None
+
+                # The cap uses each distinct block's original full-block
+                # length from the stream geometry, short tail included, so it
+                # is defined even when a commitment row is missing.
+                original_total = sum(
+                    min(self.block_size, stream_size - number * self.block_size)
+                    for number in requested_blocks)
+                if original_total > MAX_EXPORT_ORIGINAL_BYTES:
+                    raise ValueError(
+                        'the distinct blocks of an export may total at most '
+                        '128 MiB of original bytes')
+
+                # Verify every distinct touched block against the archive's
+                # original full-block commitments, and copy the healthy
+                # compressed bodies into the private snapshot.  Missing
+                # commitments, missing bodies and checksum failures all make
+                # every request intersecting that block ineligible.
+                healthy_digests = set()
+                bad_blocks = set()
+                for number in sorted(requested_blocks):
+                    commitment = commitments[number]
+                    if commitment is None:
+                        bad_blocks.add(number)
+                        continue
+                    block_len, digest = commitment
+                    row = db.execute(
+                        'SELECT packed FROM bodies WHERE digest=?',
+                        (digest,)).fetchone()
+                    try:
+                        self._unpack(
+                            number, (digest, row[0]) if row else None,
+                            block_len)
+                    except CorruptBlock:
+                        bad_blocks.add(number)
+                    else:
+                        healthy_digests.add((block_len, digest))
+
+                snapshot = sqlite3.connect(snapshot_path)
+                snapshot.execute('PRAGMA journal_mode=DELETE')
+                snapshot.execute('PRAGMA synchronous=OFF')
+                snapshot.execute('PRAGMA temp_store=MEMORY')
+                snapshot.execute(
+                    'CREATE TABLE snapshot_blocks (number INTEGER PRIMARY '
+                    'KEY, length INTEGER NOT NULL, digest BLOB NOT NULL)')
+                snapshot.execute(
+                    'CREATE TABLE snapshot_bodies (digest BLOB PRIMARY KEY, '
+                    'length INTEGER NOT NULL, packed BLOB NOT NULL)')
+                snapshot.execute('BEGIN')
+                snapshot.executemany(
+                    'INSERT INTO snapshot_blocks(number, length, digest) '
+                    'VALUES (?, ?, ?)',
+                    [(number, commitment[0], commitment[1])
+                     for number, commitment in commitments.items()
+                     if commitment is not None])
+                for block_len, digest in sorted(healthy_digests):
+                    packed = db.execute(
+                        'SELECT packed FROM bodies WHERE digest=?',
+                        (digest,)).fetchone()[0]
+                    snapshot.execute(
+                        'INSERT INTO snapshot_bodies(digest, length, '
+                        'packed) VALUES (?, ?, ?)',
+                        (digest, block_len, packed))
+                snapshot.execute('COMMIT')
+                snapshot.execute('VACUUM')
+            # The archive read transaction is now closed; archive writes may
+            # proceed during any receiver pause from here on.
+
+            request_bad = []
+            eligible_global = []
+            lengths = []
+            priorities = []
+            for global_index, (request_id, offset, length,
+                               priority) in enumerate(parsed):
+                first_bad = None
+                if length:
+                    first = offset // self.block_size
+                    last = (offset + length - 1) // self.block_size
+                    for number in range(first, last + 1):
+                        if number in bad_blocks:
+                            first_bad = number
+                            break
+                request_bad.append(first_bad)
+                if first_bad is None:
+                    # Position in the healthy-only knapsack inputs maps back
+                    # to this global request index.
+                    eligible_global.append(global_index)
+                    lengths.append(length)
+                    priorities.append(priority)
+
+            local_mask = self._export_choose(
+                lengths, priorities, max_output_bytes)
+            selected_local = {
+                eligible_global[position]
+                for position in range(len(eligible_global))
+                if local_mask & (1 << position)
+            }
+
+            results = []
+            for index, (request_id, offset, length, _priority) in enumerate(
+                    parsed):
+                if request_bad[index] is not None:
+                    results.append((request_id, 'corrupt', request_bad[index]))
+                elif index not in selected_local:
+                    results.append((request_id, 'unselected', None))
+                else:
+                    results.append((request_id, 'sent', length))
+
+            # Deliver from the frozen snapshot only.  Each fragment is at most
+            # one archive block long; nothing is buffered beyond the block in
+            # flight, so the archive may be replaced concurrently.
+            for index, (request_id, offset, length, _priority) in enumerate(
+                    parsed):
+                if index not in selected_local:
+                    continue
+                if length == 0:
+                    emit(request_id, b'', True)
+                    continue
+                cursor = offset
+                remaining = length
+                while remaining:
+                    number, skip = divmod(cursor, self.block_size)
+                    block_len, digest = snapshot.execute(
+                        'SELECT length, digest FROM snapshot_blocks '
+                        'WHERE number=?', (number,)).fetchone()
+                    packed = snapshot.execute(
+                        'SELECT packed FROM snapshot_bodies WHERE digest=?',
+                        (digest,)).fetchone()[0]
+                    block = self._unpack(number, (digest, packed), block_len)
+                    chunk = block[skip:skip + remaining]
+                    cursor += len(chunk)
+                    remaining -= len(chunk)
+                    emit(request_id, chunk, remaining == 0)
+            return results
+        finally:
+            if snapshot is not None:
+                snapshot.close()
+            self._export_clean_scratch(scratch)

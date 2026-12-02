@@ -147,14 +147,117 @@ repair: True
 shared view restored: b'ABCD'
 ```
 
+## Priority range export
+
+`export_ranges(requests, emit, *, max_output_bytes, scratch_dir)` validates
+each request against the current version's full-block commitments, selects
+the healthiest highest-priority batch that fits the byte budget, and streams
+the chosen raw bytes through `emit(request_id, data, final)`.
+
+* `requests` is a list/tuple of at most 28
+  `(request_id, offset, length, priority)` tuples; IDs are unique and use
+  `[A-Za-z0-9._-]`. A missing commitment, a missing body or a checksum failure
+  on any intersected block makes that request `corrupt` (its detail is the
+  first bad logical block number); corruption never aborts the export and
+  healthy requests remain eligible.
+* Selection runs only over healthy requests and maximises total priority,
+  then minimises total bytes, then prefers inclusion at the earliest input
+  position where two plans differ. Even identical byte ranges are charged and
+  delivered separately. The result is an input-ordered list of
+  `(request_id, status, detail)` with status `sent` (detail = bytes sent),
+  `corrupt` (detail = first bad block) or `unselected` (detail = `None`).
+* The current version is snapshotted into `scratch_dir` **before the first
+  callback**, so another process can `replace` the archive during a receiver
+  pause: the export keeps delivering the frozen bytes while later `read()`
+  calls see the new version. No held view is used, and the scratch directory
+  is empty again after the call returns or raises.
+
+This minimal example is runnable as-is and shows how to tell an unselected
+request apart from a corrupt one, plus how a receiver error is handled:
+
+```python
+import hashlib
+import io
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from packed_stream import PackedStream
+
+with TemporaryDirectory() as tmp:
+    db = Path(tmp) / "stream.db"
+    scratch = Path(tmp) / "scratch"
+    scratch.mkdir()
+    stream = PackedStream(db, block_size=4)
+    stream.replace(io.BytesIO(b"ABCDEFGHIJKLMNOPQRSTUVWX"))
+
+    requests = [
+        ("r0", 0, 8, 19),    # blocks 0-1
+        ("r1", 8, 7, 12),    # blocks 2-3
+        ("r4", 20, 4, 10),   # block 5
+    ]
+    received = []
+
+    def emit(request_id, data, final):
+        # Persist/forward each fragment; raise on a real receiver failure.
+        received.append((request_id, bytes(data), final))
+
+    # Quota 12 selects r0 (8 bytes) + r4 (4 bytes); r1 stays unselected.
+    results = stream.export_ranges(
+        requests, emit, max_output_bytes=12, scratch_dir=scratch)
+    for request_id, status, detail in results:
+        print(request_id, status, detail)
+    # r0 sent 8  /  r1 unselected None  /  r4 sent 4
+
+    # Now physically damage block 1 (the shared EFGH body). r0 intersects it,
+    # so r0 becomes corrupt and is not delivered at all; r1/r4 are untouched.
+    digest = hashlib.sha256(b"EFGH").digest()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE bodies SET packed=? WHERE digest=?",
+                     (b"damaged", digest))
+        conn.commit()
+    results = stream.export_ranges(
+        requests, emit, max_output_bytes=12, scratch_dir=scratch)
+    print(results[0])        # ('r0', 'corrupt', 1) -> first bad block is 1,
+                             # so r0 gets no emit at all
+    print(results[1])        # ('r1', 'sent', 7): healthy, and with r0 gone
+                             # it now fits the quota and is delivered
+    # A tight quota keeps a healthy request unselected; that status is
+    # distinct from a data-integrity failure.
+    tight = stream.export_ranges(
+        requests, emit, max_output_bytes=0, scratch_dir=scratch)
+    print(tight[1])          # ('r1', 'unselected', None)
+
+    # A receiver that raises: the original exception propagates immediately,
+    # later callbacks never run, already-sent bytes cannot be withdrawn, and
+    # the scratch directory is emptied by the time the call unwinds.
+    def failing_emit(request_id, data, final):
+        raise ConnectionError("receiver went away")
+
+    try:
+        stream.export_ranges(
+            requests, failing_emit, max_output_bytes=12, scratch_dir=scratch)
+    except ConnectionError as exc:
+        print("propagated:", exc)
+    print("scratch empty:", not any(scratch.iterdir()))
+```
+
+Key distinctions: `unselected` is a budget/optimisation outcome for a verified
+healthy range, whereas `corrupt` means a required block failed its committed
+length/SHA-256 check (or its body row is missing). Corrupt requests never
+trigger `emit`, even when the damage is in their last block. On a receiver
+exception the caller receives that exact exception; requests that did not get
+a successful `final=True` must be discarded by the receiver, and the export
+leaves no files behind.
+
 ## Distinguishing the failures
 
 | Exception | Meaning | What to do |
 |---|---|---|
-| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type, edit shape/order/count, fragment outside the new length, or an uncovered expansion gap | Fix the arguments/input; no state is changed by the rejected call |
+| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type (booleans are not integers), edit shape/order/count, fragment outside the new length, an uncovered expansion gap, or an `export_ranges` input whose shape/IDs/ranges/caps are invalid | Fix the arguments/input; no state is changed by the rejected call and no receiver callback runs |
 | `KeyError` | A syntactically valid view name is not currently held (read with `view=...`, `release`, or `repair`) | `hold(name)` first or check the name |
 | `CapacityExceeded` | The **final** set of bodies referenced by the new current version plus all held views contains more distinct `(length, SHA-256)` identities than `max_bodies` (corrupt/missing but referenced bodies still count) | Raise `max_bodies` or `release` unneeded views; the publish is rolled back atomically |
-| `CorruptBlock` | A block needed by a read, by publish inheritance, or by repair verification is missing or fails its committed length/SHA-256 | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block keep working |
+| `CorruptBlock` | A block needed by a read, by publish inheritance, or by repair verification is missing or fails its committed length/SHA-256. In `export_ranges` the same damage is reported per request as the `corrupt` status with the first bad block, rather than raised | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block keep working |
 
 `CapacityExceeded` is a quota/accounting rejection, **not** data corruption: no
 block health changes and the pre-publish version remains readable after
@@ -174,6 +277,19 @@ existing views and commit repairs while the source is fetching its next
 fragment. Block assembly then proceeds one block at a time and the version
 switch, quota check and body writes commit in a single transaction. Neither
 the whole edit sequence nor the whole stream is buffered in Python memory.
+
+`export_ranges` is similarly concurrency-friendly. It opens one short read
+transaction on the archive to verify the touched blocks and copy their
+commitments and healthy compressed bodies into a private snapshot database in
+`scratch_dir`; that transaction ends before the first `emit` callback, holding
+no archive lock while the receiver is paused. Another process may then run
+`replace` (and its normal SQLite journaling is unaffected); every remaining
+fragment of the in-flight export still comes from the frozen snapshot, while a
+fresh `read()` sees the replacement. The snapshot uses the DELETE journal mode
+so the only scratch file present during a pause is the snapshot database, and
+its logical length stays within the distinct touched blocks' original byte
+total plus the 2 MiB allowance; the scratch directory is emptied on return or
+on any error, including a receiver exception.
 
 Integrity checks detect corruption; they do not authenticate an untrusted
 database.
