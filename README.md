@@ -24,6 +24,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B -m unittest test_packed_publish -v
+.venv/bin/python -B -m unittest test_packed_export -v
+.venv/bin/python -B -m unittest test_packed_recovery -v
 .venv/bin/python -B demo.py
 ```
 
@@ -36,7 +38,11 @@ cross_block=cdefghi damaged_block=1 unaffected_range=ijk
 
 The acceptance scenarios (quota sharing, cross-process interleaved repair,
 storage corruption/removal, boundaries and the 32 MiB streaming memory check)
-live in `test_packed_publish.py`.
+live in `test_packed_publish.py`; the export knapsack/snapshot and 24 MiB
+streaming checks live in `test_packed_export.py`; the recovery-pack incident
+(160-block two-pack scenario, medium rotation/foreign substitution, mismatch
+and the three grouping error cases with real persisted faults) lives in
+`test_packed_recovery.py`.
 
 ## Fixed read views
 
@@ -250,14 +256,200 @@ exception the caller receives that exact exception; requests that did not get
 a successful `final=True` must be discarded by the receiver, and the export
 leaves no files behind.
 
+## Recovery packs (three capped media plus a seal)
+
+`make_recovery_pack(media, fault_groups)` prepares an incident-ready recovery
+set for the archive: three independent ordinary files at the ordered paths in
+`media` (a list or tuple of exactly three distinct, not-yet-existing paths
+whose parent directories exist), plus one ASCII `seal` (non-empty, at most 256
+characters) that the maintainer keeps **outside** the three files and passes
+back verbatim to `restore_recovery_pack(media, seal)`. The seal carries only
+identification and per-medium SHA-256 checksums (a random pack id and the
+three finished-file hashes); it never carries block data.
+
+`fault_groups` is a list/tuple of at most 256 groups; each group is a list or
+tuple of one or two `(view, block)` references. `view=None` means the current
+version; otherwise it must be a held view name (same grammar as `hold`).
+`block` is a non-negative integer block number of that version; booleans are
+not integers. Bodies are identified by their committed `(length, SHA-256)`,
+so the same body at different offsets or views is one identity. The groups
+must partition **every** distinct identity referenced by the current version
+and all held views exactly once; each reference may point at any position
+that references the body. A group is one fault domain whose one or two bodies
+may be lost together. When the archive has no bodies, pass `[]`.
+
+Making a pack verifies every committed block and the real persisted body
+(length + SHA-256) first; bad/missing commitments or bodies raise
+`CorruptBlock`, while any shape, range, duplicate-identity or coverage
+problem raises `ValueError`. The archive is never modified, and a failed
+preparation leaves none of the three media paths behind. Each completed
+medium is a binary container (magic, slot, pack id, a canonical manifest with
+the block size, every view name/logical length/per-offset commitment and the
+complete fault map, then streaming per-domain 2-of-3 split-XOR capsules) and
+its logical length stays within `block_size + 24 * 1024` bytes. Capsule
+records are self-describing and, under the cap, the smallest domains are
+packed first so the one-full-block-plus-short-tail incident domains always
+fit; the same stored domain set is written to all three slots. The manifest
+always contains the full identity/fault map, so damage can always be
+classified even when a later domain's capsule did not fit. The supported
+scale is 512 logical references, 256 distinct bodies and 32 MiB of distinct
+original bytes; the writer and restore stream one block at a time (the
+160-block/64 KiB acceptance measures tracemalloc peaks below 8 MiB).
+
+`restore_recovery_pack` authenticates each position independently through the
+seal hashes and header binding: a missing, unreadable, truncated, corrupt or
+foreign-pack file is simply an unavailable medium and can never impersonate
+its slot. Fewer than two matching complete media raise
+`RecoveryUnavailable('insufficient_media')`. With two or more media it first
+compares the archive's content identity (block size, current + held view
+names, logical lengths and every offset commitment) with the pack; a changed
+identity or a missing commitment raises `RecoveryMismatch` and never writes
+old commitments back. It then checks the real bodies: no pending identity
+returns `0`; pending identities spanning more than one fault domain raise
+`RecoveryUnavailable('cross_domain_damage')` with no repair; a single domain
+is reconstructed from any two surviving media, every candidate is checked
+against the original length and SHA-256, and a missing/unverifiable candidate
+raises `RecoveryUnavailable('invalid_reconstruction')`. All verified body
+writes commit in one transaction (bodies only; commitments and versions are
+untouched), the return value is the number of distinct bodies fixed (each
+identity once, restoring every view/offset sharing it), and the media are
+opened read-only.
+
+The following runnable example (run from the project directory) builds the
+same "shared block + view-only short tail" shape as the acceptance, prepares
+two partitions, then walks the cross-domain and same-domain incidents plus
+the medium-count and identity-mismatch failures:
+
+```python
+import hashlib, io, os, sqlite3, tempfile
+from pathlib import Path
+from packed_stream import (
+    CorruptBlock, PackedStream, RecoveryMismatch, RecoveryUnavailable)
+
+def digest(data):
+    return hashlib.sha256(data).digest()
+
+def remove_body(db, content):
+    with sqlite3.connect(db) as conn:
+        conn.execute('DELETE FROM bodies WHERE digest=?', (digest(content),))
+        conn.commit()
+
+def corrupt_body(db, content):
+    with sqlite3.connect(db) as conn:
+        conn.execute('UPDATE bodies SET packed=? WHERE digest=?',
+                     (b'bad', digest(content)))
+        conn.commit()
+
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    db = tmp / 'capture.db'
+    bs = 8
+    shared = b'SHARED01'      # one full 8-byte block, shared at two offsets
+    other = b'OTHER001'       # another full block, only in the night view
+    old_tail = b'old!'        # 4-byte short tail held only by night
+    new_tail = b'new!'        # current's different 4-byte tail
+
+    ps = PackedStream(db, bs)
+    ps.replace(io.BytesIO(shared + other + old_tail))
+    ps.hold('night')                       # pin V1 under the name "night"
+    ps.replace(io.BytesIO(shared + shared + other + new_tail))  # current V2
+
+    # Fill fault_groups from the archive's identities: enumerate the distinct
+    # (length, sha256) bodies behind current + night, then put bodies that
+    # share a fault domain into one group of 1-2 representative references.
+    groups_same_domain = [
+        [(None, 0), ('night', 2)],        # shared block + night old tail
+        [('night', 1)],                   # other full block
+        [(None, 3)],                      # current new tail
+    ]
+    groups_cross_domain = [
+        [(None, 0), ('night', 1)],        # shared grouped with "other"
+        [('night', 2), (None, 3)],        # old tail grouped with new tail
+    ]
+
+    media_a = [tmp / f'a{i}.rp' for i in range(3)]
+    media_b = [tmp / f'b{i}.rp' for i in range(3)]
+    seal_a = ps.make_recovery_pack(media_a, groups_same_domain)
+    seal_b = ps.make_recovery_pack(media_b, groups_cross_domain)
+    print('seal:', seal_a[:12], 'len', len(seal_a),
+          'sizes', [p.stat().st_size for p in media_a])
+
+    # Real incident: remove the shared body, corrupt the old tail body, and
+    # lose the first medium of each pack.
+    remove_body(db, shared)
+    corrupt_body(db, old_tail)
+    os.remove(media_a[0])
+    os.remove(media_b[0])
+
+    try:
+        ps.restore_recovery_pack(media_b, seal_b)
+    except RecoveryUnavailable as exc:
+        print('cross-domain ->', exc.reason)      # cross_domain_damage
+
+    fixed = ps.restore_recovery_pack(media_a, seal_a)
+    print('repaired bodies:', fixed)             # 2
+    reopened = PackedStream(db, bs)
+    print(reopened.read(0, bs) == shared,         # True (current offset 0)
+          reopened.read(bs, bs) == shared,       # True (current offset 8)
+          reopened.read(0, bs, view='night') == shared,
+          reopened.read(16, 4, view='night') == old_tail,
+          reopened.read(24, 4) == new_tail)
+
+    os.remove(media_a[1])                        # only one matching medium left
+    try:
+        ps.restore_recovery_pack(media_a, seal_a)
+    except RecoveryUnavailable as exc:
+        print('one medium ->', exc.reason)        # insufficient_media
+
+    db2 = tmp / 'changed.db'                     # identity drift on a 2nd archive
+    ps2 = PackedStream(db2, bs)
+    ps2.replace(io.BytesIO(b'ABCDEFGH'))
+    media_c = [tmp / f'c{i}.rp' for i in range(3)]
+    seal_c = ps2.make_recovery_pack(media_c, [[(None, 0)]])
+    ps2.replace(io.BytesIO(b'ZZZZZZZZ'))
+    try:
+        ps2.restore_recovery_pack(media_c, seal_c)
+    except RecoveryMismatch:
+        print('identity drift -> RecoveryMismatch')
+```
+
+Typical output (the seal prefix and exact seal bytes vary per pack):
+
+```text
+seal: RP3-AbH7/f ... len 156 sizes [536, 536, 536]
+cross-domain -> cross_domain_damage
+repaired bodies: 2
+True True True True True
+one medium -> insufficient_media
+identity drift -> RecoveryMismatch
+```
+
+How to read the three recovery outcomes: `cross_domain_damage` means the
+damaged identities are listed in different fault groups of the sealed map —
+the incident spans domains, so no repair is attempted and the damage stays
+after reopen. `insufficient_media` means fewer than two positions have
+complete, seal/position-matching files (missing, unreadable, corrupt,
+truncated or a foreign pack's file all count as unavailable).
+`RecoveryMismatch` means the archive's block size, held-view names, logical
+lengths or block commitments no longer equal the sealed identity (a same-named
+view re-held with different content also mismatches); the restore refuses to
+write old commitments. A same-domain incident with usable capsule material
+returns the count of distinct bodies fixed (here `2`) and every view/offset
+sharing those bodies is readable again after reopening, including from a
+separate process.
+
 ## Distinguishing the failures
 
 | Exception | Meaning | What to do |
 |---|---|---|
-| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type (booleans are not integers), edit shape/order/count, fragment outside the new length, an uncovered expansion gap, or an `export_ranges` input whose shape/IDs/ranges/caps are invalid | Fix the arguments/input; no state is changed by the rejected call and no receiver callback runs |
+| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type (booleans are not integers), edit shape/order/count, fragment outside the new length, an uncovered expansion gap, an `export_ranges` input whose shape/IDs/ranges/caps are invalid, or a recovery-pack input whose `media`/`seal`/`fault_groups` shape, path distinctness/existence, group cardinality, duplicate identity or exact-once coverage is wrong | Fix the arguments/input; no state is changed by the rejected call and no receiver callback runs (a failed `make_recovery_pack` leaves no media paths) |
 | `KeyError` | A syntactically valid view name is not currently held (read with `view=...`, `release`, or `repair`) | `hold(name)` first or check the name |
 | `CapacityExceeded` | The **final** set of bodies referenced by the new current version plus all held views contains more distinct `(length, SHA-256)` identities than `max_bodies` (corrupt/missing but referenced bodies still count) | Raise `max_bodies` or `release` unneeded views; the publish is rolled back atomically |
-| `CorruptBlock` | A block needed by a read, by publish inheritance, or by repair verification is missing or fails its committed length/SHA-256. In `export_ranges` the same damage is reported per request as the `corrupt` status with the first bad block, rather than raised | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block keep working |
+| `CorruptBlock` | A block needed by a read, by publish inheritance, by repair verification, or by `make_recovery_pack`'s full commitment/body verification is missing or fails its committed length/SHA-256. In `export_ranges` the same damage is reported per request as the `corrupt` status with the first bad block, rather than raised | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block keep working |
+| `RecoveryUnavailable` with `.reason='insufficient_media'` | Fewer than two of the three media are present, fully readable and authenticated against the `seal`/slot position (corrupt, truncated or foreign-pack files count as unavailable) | Restore the missing/offsite media or supply two matching files; nothing is repaired |
+| `RecoveryUnavailable` with `.reason='cross_domain_damage'` | The bodies currently failing verification belong to more than one sealed fault group | Treat this as a multi-domain incident; the pack cannot atomically repair it, and the damage persists after reopen |
+| `RecoveryUnavailable` with `.reason='invalid_reconstruction'` | The damaged identities are in one domain but the available media capsules contain no candidate passing the original length/SHA-256 commitments | Use another matching medium set/seal or rebuild the pack from a healthy archive; no partial repair is committed |
+| `RecoveryMismatch` | At restore the archive's content identity (block size, current + held view names, logical lengths, per-offset commitments; a missing commitment counts too) differs from the sealed pack | Re-prepare the pack for the current archive; restore never writes the pack's old commitments back |
 
 `CapacityExceeded` is a quota/accounting rejection, **not** data corruption: no
 block health changes and the pre-publish version remains readable after

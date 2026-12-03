@@ -32,11 +32,13 @@ is created or released by an export, and the scratch directory is always
 empty again when the call returns or raises.
 """
 
+import base64
 import hashlib
 import os
 import re
 import shutil
 import sqlite3
+import struct
 import zlib
 from contextlib import closing, contextmanager
 
@@ -50,9 +52,34 @@ MAX_EXPORT_ORIGINAL_BYTES = 128 * 1024 * 1024
 MAX_EXPORT_OUTPUT_BYTES = 1024 * 1024 * 1024
 NAME_RE = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 
+# Recovery pack limits (see PackedStream.make_recovery_pack).
+RECOVERY_MEDIA_COUNT = 3
+MAX_RECOVERY_GROUPS = 256
+MAX_RECOVERY_GROUP_REFS = 2
+MAX_RECOVERY_LOGICAL_REFS = 512
+MAX_RECOVERY_BODIES = 256
+MAX_RECOVERY_ORIGINAL_BYTES = 32 * 1024 * 1024
+RECOVERY_SEAL_LIMIT = 256
+RECOVERY_MEDIA_OVERHEAD = 24 * 1024
+_RECOVERY_MAGIC = b'RP3REC01'
+_RECOVERY_SEAL_PREFIX = 'RP3-'
+_RECOVERY_CHUNK = 64 * 1024
+
 
 class CorruptBlock(OSError):
     """A required block body is missing or fails its length/checksum check."""
+
+
+class RecoveryUnavailable(Exception):
+    """No valid reconstruction is possible; ``reason`` names the cause."""
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(f'recovery unavailable: {reason}')
+
+
+class RecoveryMismatch(Exception):
+    """The archive's content identity no longer matches the recovery pack."""
 
 
 class CapacityExceeded(Exception):
@@ -605,6 +632,800 @@ class PackedStream:
                 'length=excluded.length, packed=excluded.packed',
                 (digest, expected, zlib.compress(data)))
             return True
+
+    # ------------------------------------------------------------------
+    # Recovery packs: three capped media + an out-of-band seal
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _check_media_paths(media, *, must_not_exist):
+        if type(media) is not list and type(media) is not tuple:
+            raise ValueError('media must be a list or tuple of three paths')
+        if len(media) != RECOVERY_MEDIA_COUNT:
+            raise ValueError('media must contain exactly three paths')
+        paths = []
+        seen = set()
+        for index, item in enumerate(media):
+            if isinstance(item, (bytes, bytearray)):
+                raise ValueError('media paths must be strings or path-like')
+            try:
+                path = os.fspath(item)
+            except TypeError as exc:
+                raise ValueError('media paths must be file paths') from exc
+            if type(path) is not str or not path:
+                raise ValueError('media paths must be non-empty strings')
+            if path in seen:
+                raise ValueError('the three media paths must be distinct')
+            seen.add(path)
+            paths.append(path)
+        for path in paths:
+            parent = os.path.dirname(os.path.abspath(path))
+            if not os.path.isdir(parent):
+                raise ValueError(f'media parent directory does not exist: {parent}')
+            if must_not_exist and os.path.lexists(path):
+                raise ValueError(f'media path already exists: {path}')
+        return paths
+
+    @staticmethod
+    def _check_seal_shape(seal):
+        if type(seal) is not str or not seal:
+            raise ValueError('seal must be a non-empty ASCII string')
+        if len(seal) > RECOVERY_SEAL_LIMIT:
+            raise ValueError(
+                f'seal must be at most {RECOVERY_SEAL_LIMIT} characters')
+        try:
+            seal.encode('ascii')
+        except UnicodeEncodeError as exc:
+            raise ValueError('seal must be ASCII') from exc
+        return seal
+
+    @staticmethod
+    def _encode_manifest(descriptor, groups):
+        """Canonical binary manifest: archive identity plus fault map."""
+        out = bytearray()
+        out += struct.pack('>BI', 1, descriptor['block_size'])
+        versions = descriptor['versions']
+        out += struct.pack('>H', len(versions))
+        for version in versions:
+            name = version['name'] or ''
+            name_bytes = name.encode('ascii')
+            out += struct.pack('>BH', 1 if version['current'] else 0,
+                               len(name_bytes))
+            out += name_bytes
+            out += struct.pack('>Q', version['size'])
+            blocks = version['blocks']
+            out += struct.pack('>I', len(blocks))
+            for number, length, digest in blocks:
+                out += struct.pack('>II', number, length)
+                out += digest
+        out += struct.pack('>H', len(groups))
+        for group in groups:
+            out += struct.pack('>B', len(group))
+            for length, digest in group:
+                out += struct.pack('>I', length)
+                out += digest
+        return bytes(out)
+
+    @staticmethod
+    def _decode_manifest(data):
+        try:
+            pos = 0
+
+            def take(fmt):
+                nonlocal pos
+                size = struct.calcsize(fmt)
+                if pos + size > len(data):
+                    raise ValueError('truncated manifest')
+                values = struct.unpack_from(fmt, data, pos)
+                pos += size
+                return values
+
+            version, block_size = take('>BI')
+            if version != 1:
+                raise ValueError('unsupported manifest version')
+            (version_count,) = take('>H')
+            versions = []
+            for _ in range(version_count):
+                current_flag, name_len = take('>BH')
+                if pos + name_len > len(data):
+                    raise ValueError('truncated view name')
+                name_bytes = data[pos:pos + name_len]
+                pos += name_len
+                name = name_bytes.decode('ascii')
+                (size,) = take('>Q')
+                (block_count,) = take('>I')
+                blocks = []
+                for _ in range(block_count):
+                    number, length = take('>II')
+                    if pos + 32 > len(data):
+                        raise ValueError('truncated commitment digest')
+                    digest = data[pos:pos + 32]
+                    pos += 32
+                    blocks.append((number, length, digest))
+                versions.append({
+                    'current': bool(current_flag),
+                    'name': None if current_flag else name,
+                    'size': size,
+                    'blocks': blocks,
+                })
+            (group_count,) = take('>H')
+            groups = []
+            for _ in range(group_count):
+                (ref_count,) = take('>B')
+                if not 1 <= ref_count <= MAX_RECOVERY_GROUP_REFS:
+                    raise ValueError('bad group cardinality')
+                group = []
+                for _ in range(ref_count):
+                    (length,) = take('>I')
+                    if pos + 32 > len(data):
+                        raise ValueError('truncated group identity')
+                    digest = data[pos:pos + 32]
+                    pos += 32
+                    group.append((length, digest))
+                groups.append(group)
+            if pos != len(data):
+                raise ValueError('trailing manifest bytes')
+            return {'block_size': block_size, 'versions': versions,
+                    'groups': groups}
+        except (struct.error, UnicodeDecodeError) as exc:
+            raise ValueError(f'invalid recovery manifest: {exc}') from exc
+
+    def _archive_descriptor(self, db):
+        """Build the canonical content identity of the live archive."""
+        current = db.execute(
+            'SELECT id, size FROM versions WHERE is_current=1').fetchone()
+        if current is None:
+            raise CorruptBlock('current version is missing')
+        versions = []
+        rows = db.execute(
+            'SELECT id, name, size, is_current FROM versions '
+            'ORDER BY is_current DESC, name ASC, id ASC').fetchall()
+        total_refs = 0
+        identities = {}
+        for version_id, name, size, is_current in rows:
+            expected_count = (size + self.block_size - 1) // self.block_size
+            block_rows = db.execute(
+                'SELECT number, length, digest FROM version_blocks '
+                'WHERE version_id=? ORDER BY number', (version_id,)).fetchall()
+            by_number = {number: (length, digest)
+                         for number, length, digest in block_rows}
+            blocks = []
+            for number in range(expected_count):
+                commitment = by_number.get(number)
+                if commitment is None:
+                    raise CorruptBlock(
+                        f'missing block commitment for version {name or "<current>"} '
+                        f'block {number}')
+                length, digest = commitment
+                expected_len = min(self.block_size,
+                                  size - number * self.block_size)
+                if length != expected_len:
+                    raise CorruptBlock(
+                        f'block {number} commitment length {length} does not '
+                        f'match geometry length {expected_len}')
+                blocks.append((number, length, digest))
+                identities[(length, digest)] = length
+            total_refs += len(blocks)
+            versions.append({
+                'current': bool(is_current),
+                'name': None if is_current else name,
+                'size': size,
+                'blocks': blocks,
+            })
+        total_original = sum(identities.values())
+        if total_refs > MAX_RECOVERY_LOGICAL_REFS:
+            raise ValueError(
+                f'recovery pack supports at most {MAX_RECOVERY_LOGICAL_REFS} '
+                'logical block references')
+        if len(identities) > MAX_RECOVERY_BODIES:
+            raise ValueError(
+                f'recovery pack supports at most {MAX_RECOVERY_BODIES} '
+                'distinct bodies')
+        if total_original > MAX_RECOVERY_ORIGINAL_BYTES:
+            raise ValueError(
+                'recovery pack supports at most 32 MiB of distinct body bytes')
+        return {
+            'block_size': self.block_size,
+            'versions': versions,
+            'identities': identities,
+            'total_refs': total_refs,
+            'total_original': total_original,
+        }
+
+    def _parse_fault_groups(self, db, fault_groups, descriptor):
+        """Validate the group partition and return canonical group keys."""
+        if type(fault_groups) is not list and type(fault_groups) is not tuple:
+            raise ValueError('fault_groups must be a list or tuple')
+        if len(fault_groups) > MAX_RECOVERY_GROUPS:
+            raise ValueError(
+                f'at most {MAX_RECOVERY_GROUPS} fault groups are allowed')
+        current_id = db.execute(
+            'SELECT id FROM versions WHERE is_current=1').fetchone()[0]
+        held_names = {
+            row[0] for row in db.execute(
+                'SELECT name FROM versions WHERE name IS NOT NULL')}
+        groups = []
+        seen_identities = set()
+        for group in fault_groups:
+            if type(group) is not list and type(group) is not tuple:
+                raise ValueError('each fault group must be a list or tuple')
+            if not 1 <= len(group) <= MAX_RECOVERY_GROUP_REFS:
+                raise ValueError(
+                    'each fault group must contain one or two references')
+            canonical_group = []
+            for ref in group:
+                if type(ref) is not tuple and type(ref) is not list \
+                        or len(ref) != 2:
+                    raise ValueError(
+                        'each group reference must be a (view, block) pair')
+                view, block = ref
+                if view is not None:
+                    if type(view) is not str:
+                        raise ValueError('view must be None or a view name string')
+                    self._check_name(view)
+                    if view not in held_names:
+                        raise ValueError(f'held view {view!r} does not exist')
+                    version_row = db.execute(
+                        'SELECT id, size FROM versions WHERE name=?',
+                        (view,)).fetchone()
+                    version_id, size = version_row
+                else:
+                    version_id = current_id
+                    size = db.execute(
+                        'SELECT size FROM versions WHERE id=?',
+                        (current_id,)).fetchone()[0]
+                if type(block) is not int or isinstance(block, bool) \
+                        or block < 0:
+                    raise ValueError(
+                        'block number must be a nonnegative integer '
+                        '(booleans are not integers)')
+                commitment = db.execute(
+                    'SELECT length, digest FROM version_blocks '
+                    'WHERE version_id=? AND number=?',
+                    (version_id, block)).fetchone()
+                if commitment is None:
+                    raise ValueError(
+                        f'block {block} is outside the referenced version length')
+                length, digest = commitment
+                key = (length, digest)
+                if key in seen_identities:
+                    raise ValueError(
+                        'each distinct body identity must appear exactly once '
+                        'in fault_groups; a duplicate reference was given')
+                seen_identities.add(key)
+                canonical_group.append(key)
+            groups.append(canonical_group)
+        archive_identities = set(descriptor['identities'])
+        grouped = set()
+        for group in groups:
+            grouped.update(group)
+        missing = archive_identities - grouped
+        extra = grouped - archive_identities
+        if missing or extra:
+            raise ValueError(
+                'fault_groups must cover every distinct identity of the '
+                'current version and all held views exactly once '
+                f'(missing={len(missing)}, unexpected={len(extra)})')
+        return groups
+
+    def _verify_all_bodies(self, db, descriptor):
+        """Verify every distinct committed body against length + SHA-256."""
+        for version in descriptor['versions']:
+            for number, length, digest in version['blocks']:
+                row = db.execute(
+                    'SELECT packed FROM bodies WHERE digest=?',
+                    (digest,)).fetchone()
+                self._unpack(number, (digest, row[0]) if row else None, length)
+
+    @staticmethod
+    def _xor_shards(payload):
+        """Split a group payload into the three 2-of-3 XOR shares.
+
+        ``s0`` is the first half, ``s1`` the second half and ``s2`` is the
+        zero-padded XOR parity.  Any two shares reconstruct the payload.
+        """
+        half = (len(payload) + 1) // 2
+        first = payload[:half]
+        second = payload[half:]
+        width = max(len(first), len(second))
+        padded_second = second + b'\x00' * (width - len(second))
+        parity = bytes(a ^ b for a, b in zip(first, padded_second))
+        return first, second, parity
+
+    @staticmethod
+    def _reconstruct_group(shard_by_slot, group_lengths):
+        """Reconstruct one group payload from two available slot shards."""
+        available = sorted(shard_by_slot)
+        if len(available) < 2:
+            raise RecoveryUnavailable('invalid_reconstruction')
+        slot_a, slot_b = available[0], available[1]
+        shard_a = shard_by_slot[slot_a]
+        shard_b = shard_by_slot[slot_b]
+        total = sum(group_len for group_len, _digest in group_lengths)
+        half = (total + 1) // 2
+        # Role layout: slot 0 -> first half (len half), slot 1 -> second
+        # half (len total-half), slot 2 -> parity (len half).
+        if {slot_a, slot_b} == {0, 1}:
+            first = shard_a if slot_a == 0 else shard_b
+            second = shard_b if slot_b == 1 else shard_a
+            if len(first) != half or len(second) != total - half:
+                raise RecoveryUnavailable('invalid_reconstruction')
+            payload = first + second
+        elif 0 in (slot_a, slot_b) and 2 in (slot_a, slot_b):
+            first = shard_a if slot_a == 0 else shard_b
+            parity = shard_b if slot_b == 2 else shard_a
+            if len(first) != half or len(parity) != half:
+                raise RecoveryUnavailable('invalid_reconstruction')
+            padded_second = bytes(a ^ b for a, b in zip(first, parity))
+            second = padded_second[:total - half]
+            payload = first + second
+        elif 1 in (slot_a, slot_b) and 2 in (slot_a, slot_b):
+            second = shard_a if slot_a == 1 else shard_b
+            parity = shard_b if slot_b == 2 else shard_a
+            if len(second) != total - half or len(parity) != half:
+                raise RecoveryUnavailable('invalid_reconstruction')
+            padded_second = second + b'\x00' * (half - len(second))
+            first = bytes(a ^ b for a, b in zip(parity, padded_second))
+            payload = first + second
+        else:  # pragma: no cover - guarded by available slots
+            raise RecoveryUnavailable('invalid_reconstruction')
+        if len(payload) != total:
+            raise RecoveryUnavailable('invalid_reconstruction')
+        # Split back into member bodies using the committed lengths and
+        # verify every candidate against its original commitment.
+        bodies = []
+        offset = 0
+        for length, digest in group_lengths:
+            data = payload[offset:offset + length]
+            offset += length
+            if len(data) != length or hashlib.sha256(data).digest() != digest:
+                raise RecoveryUnavailable('invalid_reconstruction')
+            bodies.append(data)
+        if offset != len(payload):
+            raise RecoveryUnavailable('invalid_reconstruction')
+        return bodies
+
+    def _medium_temp_paths(self, path):
+        return f'{path}.rp-tmp-{os.getpid()}'
+
+    def _open_medium_writers(self, paths, pack_id, manifest):
+        """Open the three slot temp files and write headers + manifest."""
+        handles = []
+        tmp_paths = []
+        try:
+            for slot, path in enumerate(paths):
+                tmp_path = self._medium_temp_paths(path) + f'-{slot}'
+                handle = open(tmp_path, 'wb')
+                handle.write(_RECOVERY_MAGIC + struct.pack('>B', slot)
+                             + pack_id)
+                handle.write(struct.pack('>I', len(manifest)) + manifest)
+                handles.append(handle)
+                tmp_paths.append(tmp_path)
+            return handles, tmp_paths
+        except BaseException:
+            for handle in handles:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            for tmp_path in tmp_paths:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+            raise
+
+    @staticmethod
+    def _write_capsule_record(handle, group_index, shard):
+        handle.write(struct.pack('>II', group_index, len(shard)))
+        handle.write(shard)
+
+    def _finalize_medium_writers(self, handles, tmp_paths, paths):
+        for handle in handles:
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+        for tmp_path, path in zip(tmp_paths, paths):
+            os.replace(tmp_path, path)
+
+    def make_recovery_pack(self, media, fault_groups):
+        """Create three capped recovery media and return the ASCII ``seal``.
+
+        See the module/feature contract: ``fault_groups`` partitions every
+        distinct body identity of the current version and all held views
+        into domains of one or two references.  The archive is verified
+        but never modified; on any failure no media path is left behind.
+        """
+        paths = self._check_media_paths(media, must_not_exist=True)
+        # Validate the group shape before touching the database.
+        if type(fault_groups) is not list and type(fault_groups) is not tuple:
+            raise ValueError('fault_groups must be a list or tuple')
+        if len(fault_groups) > MAX_RECOVERY_GROUPS:
+            raise ValueError(
+                f'at most {MAX_RECOVERY_GROUPS} fault groups are allowed')
+        for group in fault_groups:
+            if type(group) is not list and type(group) is not tuple:
+                raise ValueError('each fault group must be a list or tuple')
+            if not 1 <= len(group) <= MAX_RECOVERY_GROUP_REFS:
+                raise ValueError(
+                    'each fault group must contain one or two references')
+            for ref in group:
+                if (type(ref) is not tuple and type(ref) is not list) \
+                        or len(ref) != 2:
+                    raise ValueError(
+                        'each group reference must be a (view, block) pair')
+                view, block = ref
+                if view is not None and type(view) is not str:
+                    raise ValueError('view must be None or a view name string')
+                if type(block) is not int or isinstance(block, bool) \
+                        or block < 0:
+                    raise ValueError(
+                        'block number must be a nonnegative integer '
+                        '(booleans are not integers)')
+
+        pack_id = os.urandom(16)
+        handles = []
+        tmp_paths = []
+        try:
+            with self._db() as db:
+                descriptor = self._archive_descriptor(db)
+                groups = self._parse_fault_groups(
+                    db, fault_groups, descriptor)
+                # Full commitment + real-body verification of the whole
+                # archive before any recovery byte is written.
+                self._verify_all_bodies(db, descriptor)
+
+                manifest = self._encode_manifest(descriptor, groups)
+                cap = self.block_size + RECOVERY_MEDIA_OVERHEAD
+                handles, tmp_paths = self._open_medium_writers(
+                    paths, pack_id, manifest)
+
+                # Stream one domain at a time: a group has at most two blocks,
+                # so Python allocation stays bounded by the largest block.
+                # Each medium is a capped physical file.  Under the cap the
+                # smallest domains are packed first (the incident shape is one
+                # full block plus a short tail), with self-describing records
+                # carrying their original group index; the same group set is
+                # written to every slot so any two media reconstruct a stored
+                # domain.  The manifest always carries the complete fault map
+                # for identity and cross-domain classification; a domain
+                # without capsule material is reported as
+                # invalid_reconstruction by restore.
+                def group_total(group):
+                    return sum(group_len for group_len, _digest in group)
+
+                packing_order = sorted(
+                    range(len(groups)),
+                    key=lambda gi: (group_total(groups[gi]), gi))
+                positions = [handle.tell() for handle in handles]
+                for group_index in packing_order:
+                    group = groups[group_index]
+                    total = group_total(group)
+                    half = (total + 1) // 2
+                    record_sizes = [
+                        8 + (half if slot in (0, 2) else total - half)
+                        for slot in range(3)]
+                    if any(positions[slot] + record_sizes[slot] > cap
+                           for slot in range(3)):
+                        break  # later groups are at least as large
+                    payload_chunks = []
+                    for length, digest in group:
+                        row = db.execute(
+                            'SELECT packed FROM bodies WHERE digest=?',
+                            (digest,)).fetchone()
+                        payload_chunks.append(
+                            self._unpack(0, (digest, row[0]) if row else None,
+                                         length))
+                    payload = b''.join(payload_chunks)
+                    shards = self._xor_shards(payload)
+                    for slot, handle in enumerate(handles):
+                        self._write_capsule_record(
+                            handle, group_index, shards[slot])
+                        positions[slot] = handle.tell()
+
+            self._finalize_medium_writers(handles, tmp_paths, paths)
+            handles = []
+
+            # The seal carries only identification and per-medium checksums.
+            slot_hashes = []
+            for path in paths:
+                hasher = hashlib.sha256()
+                with open(path, 'rb') as handle:
+                    while True:
+                        chunk = handle.read(_RECOVERY_CHUNK)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                slot_hashes.append(hasher.digest())
+            seal_blob = b'\x01' + pack_id + b''.join(slot_hashes)
+            seal = _RECOVERY_SEAL_PREFIX + base64.b64encode(seal_blob).decode(
+                'ascii')
+            if len(seal) > RECOVERY_SEAL_LIMIT:  # pragma: no cover
+                raise ValueError('seal exceeds the 256-byte limit')
+
+            # The capped writer keeps every finished medium within the
+            # contracted logical-length limit; verify the invariant here.
+            cap = self.block_size + RECOVERY_MEDIA_OVERHEAD
+            for path in paths:
+                if os.path.getsize(path) > cap:
+                    raise ValueError(
+                        f'recovery medium {path} exceeds the size cap '
+                        f'{cap} bytes')
+            return seal
+        except BaseException:
+            for handle in handles:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            # A failed preparation must leave the input paths as they were
+            # (the contract guarantees they did not exist before the call).
+            for path in paths:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+                for slot in range(RECOVERY_MEDIA_COUNT):
+                    try:
+                        os.unlink(self._medium_temp_paths(path) + f'-{slot}')
+                    except FileNotFoundError:
+                        pass
+            raise
+
+    @staticmethod
+    def _parse_seal(seal):
+        if type(seal) is not str or not seal or len(seal) > RECOVERY_SEAL_LIMIT:
+            raise ValueError('seal must be the non-empty ASCII string returned '
+                             'by make_recovery_pack (at most 256 chars)')
+        try:
+            seal.encode('ascii')
+        except UnicodeEncodeError as exc:
+            raise ValueError('seal must be ASCII') from exc
+        if not seal.startswith(_RECOVERY_SEAL_PREFIX):
+            return None
+        try:
+            blob = base64.b64decode(
+                seal[len(_RECOVERY_SEAL_PREFIX):], validate=True)
+        except (ValueError, base64.binascii.Error) as exc:
+            return None
+        if len(blob) != 1 + 16 + 3 * 32 or blob[0] != 1:
+            return None
+        pack_id = blob[1:17]
+        hashes = [blob[17 + i * 32:17 + (i + 1) * 32] for i in range(3)]
+        return pack_id, hashes
+
+    def _read_authenticated_medium(self, path, slot, seal_info):
+        """Read and authenticate one medium.
+
+        Returns ``(manifest, shard_index)`` where ``shard_index`` maps group
+        index to ``(shard_bytes)`` for this slot, or ``None`` when the
+        medium is missing/unreadable/corrupt/foreign.  Media are opened
+        read-only.
+        """
+        pack_id, expected_hashes = seal_info
+        try:
+            hasher = hashlib.sha256()
+            with open(path, 'rb') as handle:
+                header = handle.read(len(_RECOVERY_MAGIC) + 1 + 16)
+                if len(header) != len(_RECOVERY_MAGIC) + 1 + 16 \
+                        or header[:len(_RECOVERY_MAGIC)] != _RECOVERY_MAGIC:
+                    return None
+                file_slot = header[len(_RECOVERY_MAGIC)]
+                file_pack_id = header[len(_RECOVERY_MAGIC) + 1:]
+                hasher.update(header)
+                if file_slot != slot or file_pack_id != pack_id:
+                    return None
+                length_bytes = handle.read(4)
+                if len(length_bytes) != 4:
+                    return None
+                (manifest_len,) = struct.unpack('>I', length_bytes)
+                hasher.update(length_bytes)
+                if manifest_len <= 0 or manifest_len > RECOVERY_MEDIA_OVERHEAD \
+                        + 64 * 1024:
+                    return None
+                manifest_bytes = handle.read(manifest_len)
+                if len(manifest_bytes) != manifest_len:
+                    return None
+                hasher.update(manifest_bytes)
+                manifest = self._decode_manifest(manifest_bytes)
+
+                # Hash the remaining capsule region in bounded chunks.
+                while True:
+                    chunk = handle.read(_RECOVERY_CHUNK)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+            if hasher.digest() != expected_hashes[slot]:
+                return None
+            return manifest
+        except (OSError, ValueError, struct.error):
+            return None
+
+    @staticmethod
+    def _read_group_shard(path, target_group):
+        """Read one medium's capsule shard for ``target_group``.
+
+        Records are self-describing (group index + shard length) and may be
+        packed in size-priority order and/or be a subset of the manifest's
+        groups, so the capsule region is scanned rather than index-walked.
+        """
+        with open(path, 'rb') as handle:
+            header_size = len(_RECOVERY_MAGIC) + 1 + 16
+            handle.seek(header_size)
+            length_bytes = handle.read(4)
+            if len(length_bytes) != 4:
+                raise RecoveryUnavailable('invalid_reconstruction')
+            (manifest_len,) = struct.unpack('>I', length_bytes)
+            handle.seek(header_size + 4 + manifest_len)
+            while True:
+                record_header = handle.read(8)
+                if not record_header:
+                    break
+                if len(record_header) != 8:
+                    raise RecoveryUnavailable('invalid_reconstruction')
+                recorded_index, recorded_len = struct.unpack(
+                    '>II', record_header)
+                if recorded_index == target_group:
+                    shard = handle.read(recorded_len)
+                    if len(shard) != recorded_len:
+                        raise RecoveryUnavailable('invalid_reconstruction')
+                    return shard
+                handle.seek(recorded_len, os.SEEK_CUR)
+        raise RecoveryUnavailable('invalid_reconstruction')
+
+    def restore_recovery_pack(self, media, seal):
+        """Restore every damaged body of one same-domain fault group.
+
+        Returns the number of distinct bodies repaired (``0`` when the
+        archive is already healthy).  Raises ``ValueError`` for bad input
+        shapes, ``RecoveryUnavailable`` (with ``reason``) when recovery is
+        impossible and ``RecoveryMismatch`` when the archive identity does
+        not match the pack.  The media files are only ever read.
+        """
+        paths = self._check_media_paths(media, must_not_exist=False)
+        seal_text = self._check_seal_shape(seal)
+        seal_info = self._parse_seal(seal_text)
+        if seal_info is None:
+            # A syntactically valid but unrecognised seal matches no medium.
+            raise RecoveryUnavailable('insufficient_media')
+
+        # Authenticate every position independently; unavailable slots are
+        # simply absent.  A foreign pack's file fails its position hash.
+        manifests = {}
+        available_slots = []
+        for slot, path in enumerate(paths):
+            manifest = self._read_authenticated_medium(path, slot, seal_info)
+            if manifest is not None:
+                manifests[slot] = manifest
+                available_slots.append(slot)
+        if len(available_slots) < RECOVERY_MEDIA_COUNT - 1:
+            raise RecoveryUnavailable('insufficient_media')
+
+        # All authentic media carry the same canonical manifest.
+        manifest = manifests[available_slots[0]]
+        for slot in available_slots[1:]:
+            if self._encode_manifest(manifests[slot], manifests[slot]['groups']) \
+                    != self._encode_manifest(manifest, manifest['groups']):
+                # Should be impossible for seal-authenticated files.
+                raise RecoveryUnavailable('insufficient_media')
+        if manifest['block_size'] != self.block_size:
+            raise RecoveryMismatch('block size differs from the recovery pack')
+
+        # Step 1: verify the archive's content identity against the pack.
+        # A missing or unreadable commitment means the archive identity no
+        # longer matches the sealed pack -> RecoveryMismatch (never repair or
+        # rewrite commitments in this path).
+        with self._db() as db:
+            try:
+                current_descriptor = self._archive_descriptor(db)
+            except CorruptBlock as exc:
+                raise RecoveryMismatch(
+                    f'archive commitment is missing or invalid: {exc}') from exc
+        if self._descriptor_identity(current_descriptor) != \
+                self._manifest_identity(manifest):
+            raise RecoveryMismatch(
+                'archive content identity does not match the recovery pack')
+
+        # Step 2: find the identities whose real bodies are missing or fail
+        # the committed length/SHA-256 check.
+        pending = []
+        with self._db() as db:
+            for version in current_descriptor['versions']:
+                for number, length, digest in version['blocks']:
+                    key = (length, digest)
+                    if key in {item[0] for item in pending}:
+                        continue
+                    row = db.execute(
+                        'SELECT packed FROM bodies WHERE digest=?',
+                        (digest,)).fetchone()
+                    try:
+                        self._unpack(number,
+                                     (digest, row[0]) if row else None,
+                                     length)
+                    except CorruptBlock:
+                        pending.append((key, number))
+        if not pending:
+            return 0
+
+        # Step 3: every pending identity must belong to one fault domain.
+        key_to_group = {}
+        for group_index, group in enumerate(manifest['groups']):
+            for key in group:
+                key_to_group[key] = group_index
+        pending_groups = set()
+        for key, _number in pending:
+            group_index = key_to_group.get(key)
+            if group_index is None:
+                # A damaged identity unknown to the pack cannot be classified
+                # or reconstructed; identity matching above should prevent
+                # this, but treat it as a cross-domain/impossible case.
+                raise RecoveryMismatch(
+                    'damaged identity is not covered by the recovery pack')
+            pending_groups.add(group_index)
+        if len(pending_groups) > 1:
+            raise RecoveryUnavailable('cross_domain_damage')
+        target_group = next(iter(pending_groups))
+        target_group_keys = manifest['groups'][target_group]
+        pending_keys = {key for key, _n in pending}
+        if not pending_keys.issubset(set(target_group_keys)):
+            # The damaged set is within one group by construction; this is
+            # a defensive guard.
+            raise RecoveryUnavailable('cross_domain_damage')
+
+        # Step 4: read the target group's shards from the available media and
+        # reconstruct every member body; all candidates must pass the
+        # original commitments before anything is written.
+        shard_by_slot = {}
+        for slot in available_slots:
+            try:
+                shard = self._read_group_shard(paths[slot], target_group)
+            except (OSError, ValueError, RecoveryUnavailable):
+                continue
+            shard_by_slot[slot] = shard
+        try:
+            reconstructed = self._reconstruct_group(
+                shard_by_slot, target_group_keys)
+        except RecoveryUnavailable:
+            raise RecoveryUnavailable('invalid_reconstruction')
+        candidate_by_key = {
+            key: data for key, data in zip(target_group_keys, reconstructed)
+        }
+        repairs = []
+        for key, _number in pending:
+            data = candidate_by_key.get(key)
+            if data is None:
+                raise RecoveryUnavailable('invalid_reconstruction')
+            length, digest = key
+            if len(data) != length or hashlib.sha256(data).digest() != digest:
+                raise RecoveryUnavailable('invalid_reconstruction')
+            repairs.append((length, digest, data))
+
+        # Step 5: commit all body repairs in one atomic transaction.  Only
+        # the content-addressed bodies table is touched; commitments and
+        # versions are never modified.
+        with self._db(write=True) as db:
+            for length, digest, data in repairs:
+                db.execute(
+                    'INSERT INTO bodies(digest, length, packed) '
+                    'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
+                    'length=excluded.length, packed=excluded.packed',
+                    (digest, length, zlib.compress(data)))
+        return len(repairs)
+
+    @staticmethod
+    def _descriptor_identity(descriptor):
+        return [
+            (v['current'], v['name'], v['size'],
+             tuple((n, l, d) for n, l, d in v['blocks']))
+            for v in descriptor['versions']
+        ]
+
+    @staticmethod
+    def _manifest_identity(manifest):
+        return [
+            (v['current'], v['name'], v['size'],
+             tuple((n, l, d) for n, l, d in v['blocks']))
+            for v in manifest['versions']
+        ]
 
     # ------------------------------------------------------------------
     # Priority range export with a frozen, self-contained snapshot
