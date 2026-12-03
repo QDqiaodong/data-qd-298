@@ -26,6 +26,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest test_packed_publish -v
 .venv/bin/python -B -m unittest test_packed_export -v
 .venv/bin/python -B -m unittest test_packed_recovery -v
+.venv/bin/python -B -m unittest test_packed_relocate -v
 .venv/bin/python -B demo.py
 ```
 
@@ -42,7 +43,10 @@ live in `test_packed_publish.py`; the export knapsack/snapshot and 24 MiB
 streaming checks live in `test_packed_export.py`; the recovery-pack incident
 (160-block two-pack scenario, medium rotation/foreign substitution, mismatch
 and the three grouping error cases with real persisted faults) lives in
-`test_packed_recovery.py`.
+`test_packed_recovery.py`; and the relocation scenarios (quota 5 vs 6, a
+paused publish across the handover, read-only old paths, callback/`OSError`
+rollback and the 384-block 64 KiB catch-up run) live in
+`test_packed_relocate.py`.
 
 ## Fixed read views
 
@@ -438,14 +442,110 @@ returns the count of distinct bodies fixed (here `2`) and every view/offset
 sharing those bodies is readable again after reopening, including from a
 separate process.
 
+## Relocating the archive to a new disk
+
+`relocate(target, *, max_catchup_bytes, on_body=None)` prepares a writable
+copy of the archive next to `target` while the old database is **still
+writable**, then decides whether the write side can be switched. `target` is
+an ordinary archive path in another directory whose parent already exists and
+whose file (and SQLite sidecars) must not exist yet; the running capture keeps
+writing the old archive during the whole preparation.
+
+* **Prepare** walks the version current when the call starts, then every still
+  held view in ASCII name order, and every block in number order. Each distinct
+  `(length, SHA-256)` identity is verified against the real persisted body and
+  copied to the new archive exactly once, reported as
+  `on_body('prepare', length, digest_hex, state)` with `state` `'ready'` or
+  `'damaged'`. A missing or corrupt body stays reported damaged: the target
+  keeps the commitment and its `read` raises `CorruptBlock` for that range
+  exactly like the source. A missing commitment or a commitment whose length
+  does not match the stream geometry raises `CorruptBlock` and publishes no
+  target. Before each callback returns the next identity's body is not
+  touched, so the callback may synchronously wait for another process to
+  commit `replace`/`publish`/`hold`/`release`/`repair`; such writes are
+  honoured. Source limits: at most 8,192 logical references and 128 MiB of
+  distinct original bytes, checked at start and cutover (`ValueError`).
+* **Decide** (on one consistent state that includes every write committed
+  during the callbacks) charges the bytes still referenced and healthy but
+  absent from the prepared copy: bodies that were damaged at start and fixed
+  during preparation count, bodies still damaged do not, and an identity
+  referenced at several places or views counts once. If that total exceeds
+  `max_catchup_bytes` the call raises `CutoverLimit` with `.needed`/`.limit`
+  **before any cutover body is read**, leaves the target path absent, deletes
+  the private temp file and leaves the source writable.
+* **Cut over** re-reads each pending source body at most once, calling
+  `on_body('catchup', length, hex_digest, 'ready')` immediately before that
+  read (cutover callbacks must only record progress). Then it revokes the
+  source's write access first and only afterwards publishes the target path.
+  After that, any instance opened through the old path — old or newly
+  created — still reads normally but every `replace`, `publish`, `hold`,
+  `release`, `repair` and recovery-pack restore raises `ReadOnlyArchive`.
+  The target is a normal read/write archive, keeps only the bodies the final
+  current version and remaining views reference, and works after the source
+  files are moved away.
+
+On a quota refusal, a callback exception (propagated unchanged) or a failure
+to publish the visible path, no target path and no temp file is left and the
+source stays writable. Another committed write, release or repair is never
+undone. The following runnable example shows when the capture still writes the
+old archive, when the write side should switch, and how a quota refusal is
+handled:
+
+```python
+import io
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from packed_stream import CutoverLimit, PackedStream
+
+with TemporaryDirectory() as tmp:
+    old = Path(tmp) / "old" / "capture.db"
+    new = Path(tmp) / "new" / "capture.db"
+    old.parent.mkdir()
+    new.parent.mkdir()
+    stream = PackedStream(old, 4096)
+    stream.replace(io.BytesIO(b"payload" * 1024))
+    stream.hold("night")
+
+    def on_body(kind, length, digest, state):
+        # Preparation: the capture keeps writing `old` here (e.g. it may
+        # commit repair/publish from another process while you wait).
+        # Catch-up: only record progress; do not touch any archive.
+        print(kind, length, digest[:12], state)
+
+    try:
+        needed = stream.relocate(new, max_catchup_bytes=64 * 1024,
+                                 on_body=on_body)
+    except CutoverLimit as exc:
+        # Too much changed while preparing: stay on `old` (still writable),
+        # no `new` file exists.  Do the switch in the next maintenance
+        # window, or raise the quota when the disk-change budget allows it.
+        print("cutover refused:", exc.needed, ">", exc.limit)
+    else:
+        print("cut over after", needed, "catch-up bytes")
+        # `stream` (and any reopened instance) now reads `old` but every
+        # write raises ReadOnlyArchive; new captures should open `new`.
+```
+
+Typical output:
+
+```text
+prepare 4096 ... ready
+...
+cut over after 0 catch-up bytes
+```
+
 ## Distinguishing the failures
 
 | Exception | Meaning | What to do |
 |---|---|---|
-| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type (booleans are not integers), edit shape/order/count, fragment outside the new length, an uncovered expansion gap, an `export_ranges` input whose shape/IDs/ranges/caps are invalid, or a recovery-pack input whose `media`/`seal`/`fault_groups` shape, path distinctness/existence, group cardinality, duplicate identity or exact-once coverage is wrong | Fix the arguments/input; no state is changed by the rejected call and no receiver callback runs (a failed `make_recovery_pack` leaves no media paths) |
+| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type (booleans are not integers), edit shape/order/count, fragment outside the new length, an uncovered expansion gap, an `export_ranges` input whose shape/IDs/ranges/caps are invalid, a recovery-pack input whose `media`/`seal`/`fault_groups` shape, path distinctness/existence, group cardinality, duplicate identity or exact-once coverage is wrong, or a `relocate` input (`max_catchup_bytes`, `on_body`, target path/parent/existing sidecars) or relocation scale outside the contract | Fix the arguments/input; no state is changed by the rejected call and no receiver callback runs (a failed `make_recovery_pack` leaves no media paths; a rejected `relocate` leaves no target/temp file) |
 | `KeyError` | A syntactically valid view name is not currently held (read with `view=...`, `release`, or `repair`) | `hold(name)` first or check the name |
 | `CapacityExceeded` | The **final** set of bodies referenced by the new current version plus all held views contains more distinct `(length, SHA-256)` identities than `max_bodies` (corrupt/missing but referenced bodies still count) | Raise `max_bodies` or `release` unneeded views; the publish is rolled back atomically |
-| `CorruptBlock` | A block needed by a read, by publish inheritance, by repair verification, or by `make_recovery_pack`'s full commitment/body verification is missing or fails its committed length/SHA-256. In `export_ranges` the same damage is reported per request as the `corrupt` status with the first bad block, rather than raised | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block keep working |
+| `CutoverLimit` | A `relocate` call would need more than `max_catchup_bytes` of healthy, still-referenced bodies that the prepared copy lacks (`.needed`/`.limit` carry the numbers) | Retry in the next maintenance window, raise the quota, or release/repair views first; the source stays writable and no target/temp file is left |
+| `ReadOnlyArchive` | The archive already handed write access to a relocated copy: any `replace`, `publish`, `hold`, `release`, `repair`, recovery-pack restore or second `relocate` through the old path is refused (reads keep working) | Configure the capture to open the new archive path; the old file is kept as the archive's readable history |
+| `CorruptBlock` | A block needed by a read, by publish inheritance, by repair verification, by `make_recovery_pack`'s full commitment/body verification, or by `relocate`'s commitment geometry check is missing or fails its committed length/SHA-256. In `export_ranges` the same damage is reported per request as the `corrupt` status with the first bad block, rather than raised. During `relocate` a missing/corrupt *body* is not fatal: it stays `damaged` and the target keeps the same read failure | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block keep working |
 | `RecoveryUnavailable` with `.reason='insufficient_media'` | Fewer than two of the three media are present, fully readable and authenticated against the `seal`/slot position (corrupt, truncated or foreign-pack files count as unavailable) | Restore the missing/offsite media or supply two matching files; nothing is repaired |
 | `RecoveryUnavailable` with `.reason='cross_domain_damage'` | The bodies currently failing verification belong to more than one sealed fault group | Treat this as a multi-domain incident; the pack cannot atomically repair it, and the damage persists after reopen |
 | `RecoveryUnavailable` with `.reason='invalid_reconstruction'` | The damaged identities are in one domain but the available media capsules contain no candidate passing the original length/SHA-256 commitments | Use another matching medium set/seal or rebuild the pack from a healthy archive; no partial repair is committed |
@@ -482,6 +582,18 @@ so the only scratch file present during a pause is the snapshot database, and
 its logical length stays within the distinct touched blocks' original byte
 total plus the 2 MiB allowance; the scratch directory is emptied on return or
 on any error, including a receiver exception.
+
+`relocate` prepares from a WAL read snapshot of the source (writer frames live
+in the `-wal` sidecar), so the capture keeps committing while every
+preparation body is verified and copied. The read transaction ends before the
+cutover, which re-reads a fresh consistent state, decides the quota without
+reading any body, then reads each pending body at most once while another
+process may still commit. Only then is the source's write access revoked (a
+plain `meta` flag checked by every write entry point) and the prepared file
+renamed into the visible target path, so no write can land in the old archive
+after the new one appears. The target is folded into a single DELETE-journal
+file and carries only the bodies its final versions reference; callbacks never
+run while a source lock is held and may block on other processes.
 
 Integrity checks detect corruption; they do not authenticate an untrusted
 database.

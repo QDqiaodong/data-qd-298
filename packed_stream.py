@@ -39,6 +39,7 @@ import re
 import shutil
 import sqlite3
 import struct
+import threading
 import zlib
 from contextlib import closing, contextmanager
 
@@ -50,7 +51,13 @@ MAX_EXPORT_REQUESTS = 28
 MAX_EXPORT_BLOCKS = 8_192
 MAX_EXPORT_ORIGINAL_BYTES = 128 * 1024 * 1024
 MAX_EXPORT_OUTPUT_BYTES = 1024 * 1024 * 1024
+MAX_RELOCATE_REFS = 8_192
+MAX_RELOCATE_ORIGINAL_BYTES = 128 * 1024 * 1024
+MAX_CATCHUP_BYTES = 128 * 1024 * 1024
 NAME_RE = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
+
+_RELOCATIONS_IN_PROGRESS = set()
+_RELOCATION_LOCK = threading.Lock()
 
 # Recovery pack limits (see PackedStream.make_recovery_pack).
 RECOVERY_MEDIA_COUNT = 3
@@ -93,19 +100,45 @@ class CapacityExceeded(Exception):
             f'limit is {limit}')
 
 
+class CutoverLimit(Exception):
+    """Cutover needs more catch-up bytes than ``max_catchup_bytes`` allows."""
+
+    def __init__(self, needed, limit):
+        self.needed = needed
+        self.limit = limit
+        super().__init__(
+            f'cutover needs {needed} bytes of catch-up, limit is {limit}')
+
+
+class ReadOnlyArchive(Exception):
+    """The archive already surrendered write access to a relocated copy."""
+
+
 class PackedStream:
     def __init__(self, path, block_size=65536):
         if type(block_size) is not int or not 1 <= block_size <= MAX_BLOCK:
             raise ValueError('invalid block size')
         self.path = path
         self.block_size = block_size
-        with self._db(write=True) as db:
+        # Opening (and idempotently upgrading the schema of) a read-only
+        # archive stays allowed: the handover flag only rejects the streaming
+        # write entry points, not ordinary reads or reopens.
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
             tables = {
                 row[0]
                 for row in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")
             }
             self._create_tables(db)
+            meta_columns = {
+                row[1] for row in db.execute('PRAGMA table_info(meta)')}
+            for column, definition in (
+                    ('readonly', 'INTEGER NOT NULL DEFAULT 0'),
+                    ('relocate_in_progress', 'INTEGER NOT NULL DEFAULT 0')):
+                if column not in meta_columns:
+                    db.execute(
+                        f'ALTER TABLE meta ADD COLUMN {column} {definition}')
             if 'meta' in tables:
                 row = db.execute(
                     'SELECT block_size FROM meta WHERE id=1').fetchone()
@@ -132,7 +165,9 @@ class PackedStream:
         db.execute('CREATE TABLE IF NOT EXISTS meta ('
                    'id INTEGER PRIMARY KEY CHECK (id=1), '
                    'block_size INTEGER NOT NULL, '
-                   'schema_version INTEGER NOT NULL)')
+                   'schema_version INTEGER NOT NULL, '
+                   'readonly INTEGER NOT NULL DEFAULT 0, '
+                   'relocate_in_progress INTEGER NOT NULL DEFAULT 0)')
         db.execute('CREATE TABLE IF NOT EXISTS bodies ('
                    'digest BLOB PRIMARY KEY, '
                    'length INTEGER NOT NULL, '
@@ -188,7 +223,26 @@ class PackedStream:
     def _db(self, *, write=False):
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            if write:
+                try:
+                    readonly = db.execute(
+                        'SELECT readonly FROM meta WHERE id=1').fetchone()
+                except sqlite3.OperationalError:
+                    readonly = None
+                if readonly and readonly[0]:
+                    raise ReadOnlyArchive(
+                        'this archive already handed write access to a '
+                        'relocated copy')
             yield db
+
+    def _is_readonly(self):
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            try:
+                row = db.execute(
+                    'SELECT readonly FROM meta WHERE id=1').fetchone()
+            except sqlite3.OperationalError:
+                return False
+            return bool(row and row[0])
 
     @staticmethod
     def _check_name(name):
@@ -372,6 +426,9 @@ class PackedStream:
             raise ValueError('size must be a nonnegative integer')
         if type(max_bodies) is not int or max_bodies <= 0:
             raise ValueError('max_bodies must be a positive integer')
+        if self._is_readonly():
+            raise ReadOnlyArchive(
+                'this archive already handed write access to a relocated copy')
         block_count = (size + self.block_size - 1) // self.block_size
         if block_count > MAX_PUBLISH_BLOCKS:
             raise ValueError(
@@ -437,6 +494,11 @@ class PackedStream:
             # accounting and the atomic version switch.
             conn.execute('BEGIN IMMEDIATE')
             try:
+                if conn.execute(
+                        'SELECT readonly FROM meta WHERE id=1').fetchone()[0]:
+                    raise ReadOnlyArchive(
+                        'this archive already handed write access to a '
+                        'relocated copy')
                 current = conn.execute(
                     'SELECT id, size FROM versions WHERE is_current=1'
                 ).fetchone()
@@ -634,8 +696,445 @@ class PackedStream:
             return True
 
     # ------------------------------------------------------------------
-    # Recovery packs: three capped media + an out-of-band seal
+    # Relocation to a new archive file
     # ------------------------------------------------------------------
+    def relocate(self, target, *, max_catchup_bytes, on_body=None):
+        """Prepare a writable copy of this archive and optionally cut over.
+
+        The archive stays writable while the copy is prepared from the version
+        current when the call starts and every fixed view then held.  Each
+        distinct body identity is verified against the source and copied once,
+        reporting ``on_body('prepare', length, digest_hex, state)`` as it is
+        handled.  A consistent state is then read from the source, the bodies
+        that still need catching up are charged against
+        ``max_catchup_bytes``, and on success the source loses write access
+        before ``target`` becomes visible.  Raises ``CutoverLimit`` when the
+        catch-up exceeds the quota, and returns the catch-up byte count.
+        """
+        if (type(max_catchup_bytes) is not int
+                or not 0 <= max_catchup_bytes <= MAX_CATCHUP_BYTES):
+            raise ValueError(
+                'max_catchup_bytes must be an integer in [0, 128 MiB]')
+        if on_body is not None and not callable(on_body):
+            raise ValueError('on_body must be callable or None')
+        if isinstance(target, (bytes, bytearray)):
+            raise ValueError('target must be a file path')
+        try:
+            target_path = os.fspath(target)
+        except TypeError as exc:
+            raise ValueError('target must be a file path') from exc
+        if type(target_path) is not str or not target_path:
+            raise ValueError('target must be a non-empty string path')
+        target_path = os.path.abspath(target_path)
+        source_path = os.path.abspath(self.path)
+        parent = os.path.dirname(target_path)
+        if not os.path.isdir(parent):
+            raise ValueError('target parent directory does not exist')
+        if os.path.exists(target_path):
+            raise ValueError('target path already exists')
+        if target_path == source_path:
+            raise ValueError('target must not be the source archive')
+        for suffix in ('', '-journal', '-wal', '-shm'):
+            if os.path.lexists(target_path + suffix):
+                raise ValueError('target archive files already exist')
+        if self._is_readonly():
+            raise ReadOnlyArchive(
+                'this archive already handed write access to a relocated copy')
+
+        key = (os.path.realpath(source_path))
+        with _RELOCATION_LOCK:
+            if key in _RELOCATIONS_IN_PROGRESS:
+                raise ValueError(
+                    'a relocation from this source archive is already '
+                    'scheduled')
+            _RELOCATIONS_IN_PROGRESS.add(key)
+        try:
+            return self._relocate(
+                source_path, target_path, max_catchup_bytes, on_body)
+        finally:
+            with _RELOCATION_LOCK:
+                _RELOCATIONS_IN_PROGRESS.discard(key)
+
+    def _start_snapshot(self):
+        """Pin the source's blocks in WAL mode and return (db, version info).
+
+        Writer frames live in the ``-wal`` sidecar, so a long read transaction
+        never blocks the running capture process.  The preparation phase keeps
+        this transaction open and resolves bodies through it.
+        """
+        conn = sqlite3.connect(self.path, timeout=2)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA wal_autocheckpoint=1')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('BEGIN')
+        try:
+            snapshot = self._relocate_snapshot(conn)
+            rows = self._relocate_version_rows(conn, snapshot)
+            self._relocate_check_scale(snapshot, rows)
+        except BaseException:
+            conn.close()
+            raise
+        return conn, snapshot, rows
+
+    def _relocate_recheck(self, damaged, health):
+        """After a callback returns, re-verify bodies reported damaged.
+
+        A repair committed by another process during the callback (or just
+        after it) shows up here.  Each identity is checked at most until it
+        is seen healthy; bodies are opened read-only and the connection is
+        closed immediately so the running capture may keep writing.
+        """
+        pending = [identity for identity in damaged
+                   if not health.get(identity, False)]
+        if not pending:
+            return
+        with closing(sqlite3.connect(self.path, timeout=2)) as db:
+            for length, digest in pending:
+                row = db.execute(
+                    'SELECT packed FROM bodies WHERE digest=?',
+                    (digest,)).fetchone()
+                try:
+                    self._unpack(0, (digest, row[0]) if row else None,
+                                 length)
+                except CorruptBlock:
+                    continue
+                health[(length, digest)] = True
+
+    def _relocate(self, source_path, target_path, max_catchup_bytes, on_body):
+        # A private destination database is created next to the final path.
+        # It stays invisible at the final path until cutover succeeds.
+        tmp_path = (f'{target_path}.relocate-tmp-{os.getpid()}'
+                    f'-{hashlib.sha256(os.urandom(8)).hexdigest()[:8]}')
+        dest = None
+
+        def cleanup_tmp():
+            for suffix in ('', '-journal', '-wal', '-shm'):
+                try:
+                    os.unlink(tmp_path + suffix)
+                except FileNotFoundError:
+                    pass
+
+        cleanup_tmp()
+
+        def emit(kind, length, digest, state):
+            if on_body is not None:
+                on_body(kind, length, digest.hex(), state)
+
+        try:
+            source, snapshot, rows = self._start_snapshot()
+            try:
+                dest = sqlite3.connect(tmp_path)
+                dest.execute('PRAGMA journal_mode=DELETE')
+                dest.execute('PRAGMA synchronous=OFF')
+                dest.execute('BEGIN IMMEDIATE')
+                self._create_tables(dest)
+                dest.execute(
+                    'INSERT INTO meta(id, block_size, schema_version, '
+                    'readonly, relocate_in_progress) VALUES (1, ?, 2, 0, 0)',
+                    (self.block_size,))
+
+                # ---------- prepare from the start snapshot ----------
+                # The callback runs after the body was verified and, for a
+                # healthy body, staged; the next identity is not touched until
+                # it returns.
+                reported = set()
+                prepared = set()
+                damaged = set()
+                health = {}  # identity -> health as last observed
+                for _version_id, blocks in rows:
+                    for number, length, digest in blocks:
+                        identity = (length, digest)
+                        if identity in reported:
+                            continue
+                        reported.add(identity)
+                        data = self._relocate_read_body(
+                            source, number, length, digest)
+                        if data is None:
+                            damaged.add(identity)
+                            health[identity] = False
+                            emit('prepare', length, digest, 'damaged')
+                            self._relocate_recheck(damaged, health)
+                            continue
+                        prepared.add(identity)
+                        health[identity] = True
+                        dest.execute(
+                            'INSERT OR IGNORE INTO bodies(digest, length, '
+                            'packed) VALUES (?, ?, ?)',
+                            (digest, length, zlib.compress(data)))
+                        emit('prepare', length, digest, 'ready')
+                        self._relocate_recheck(damaged, health)
+            finally:
+                try:
+                    source.execute('ROLLBACK')
+                except sqlite3.Error:
+                    pass
+                source.close()
+
+            # ---------- freeze and decide the cutover ----------
+            # A fresh read transaction on the *same* WAL database sees every
+            # write that committed before its BEGIN, including the ones a
+            # preparation callback just made, while still allowing the
+            # capture to keep writing.
+            finish, rows = self._relocate_freeze()
+            try:
+                needed, pending = self._relocate_measure(
+                    finish, rows, prepared, health)
+            except BaseException:
+                finish['conn'].close()
+                raise
+            if needed > max_catchup_bytes:
+                finish['conn'].close()
+                raise CutoverLimit(needed, max_catchup_bytes)
+
+            # ---------- catch-up, quota already decided ----------
+            # Every pending identity is read exactly once here from the
+            # frozen cutover state; nothing already healthy in the prepared
+            # copy is touched again.
+            catchup_conn = finish['conn']
+            try:
+                for identity, position in pending:
+                    number, length, digest = position
+                    emit('catchup', length, digest, 'ready')
+                    data = self._relocate_read_body(
+                        catchup_conn, number, length, digest)
+                    if data is None:  # pragma: no cover - frozen twice
+                        continue
+                    dest.execute(
+                        'INSERT OR IGNORE INTO bodies(digest, length, '
+                        'packed) VALUES (?, ?, ?)',
+                        (digest, length, zlib.compress(data)))
+            finally:
+                catchup_conn.close()
+
+            # Persist the final versions, commitments and held views.  The
+            # prepared/caught-up bodies staged above commit first.
+            dest.execute('COMMIT')
+            dest.execute('BEGIN IMMEDIATE')
+            dest.executemany(
+                'INSERT INTO versions(name, size, is_current) '
+                'VALUES (?, ?, ?)',
+                [(None, finish['current_size'], 1)]
+                + [(name, size, 0) for name, size in finish['held']])
+            dest_versions = dest.execute(
+                'SELECT id, name FROM versions WHERE name IS NOT NULL '
+                'ORDER BY name ASC').fetchall()
+            by_source = {finish['current_id']: 1}
+            for target_id, name in dest_versions:
+                by_source[finish['held_ids'][name]] = target_id
+            for source_id, blocks in rows:
+                target_id = by_source.get(source_id)
+                if target_id is None:
+                    continue  # Released during the cutover window.
+                dest.executemany(
+                    'INSERT INTO version_blocks(version_id, number, '
+                    'length, digest) VALUES (?, ?, ?, ?)',
+                    [(target_id, number, length, digest)
+                     for number, length, digest in blocks])
+            # Drop bodies that no final version references any more (views
+            # released during preparation or the cutover window).
+            dest.execute(
+                'DELETE FROM bodies WHERE digest NOT IN '
+                '(SELECT digest FROM version_blocks)')
+            dest.execute('COMMIT')
+            dest.close()
+            dest = None
+            # Fold the finished copy into one compact file, so only the
+            # retained bodies remain physically stored.
+            with closing(sqlite3.connect(tmp_path, timeout=2)) as check:
+                check.execute('PRAGMA journal_mode=DELETE')
+                check.execute('VACUUM')
+
+            # ---------- hand over write access ----------
+            # The source becomes read-only *before* the destination path
+            # becomes visible, so a writer through the old path can never
+            # commit into it after the new archive is published.
+            self._relocate_revoke()
+            if not self._is_readonly():  # pragma: no cover - defensive
+                raise ReadOnlyArchive(
+                    'archive write access could not be revoked')
+            try:
+                os.replace(tmp_path, target_path)
+            except BaseException:
+                # Publishing the visible path failed: give write access back
+                # so the source archive stays exactly as usable as before.
+                self._relocate_restore_writable()
+                raise
+            return needed
+        finally:
+            if dest is not None:
+                try:
+                    dest.close()
+                except sqlite3.Error:
+                    pass
+            cleanup_tmp()
+
+    def _relocate_freeze(self):
+        """Take the one consistent cutover state from the source."""
+        conn = sqlite3.connect(self.path, timeout=2)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('BEGIN')
+        try:
+            snapshot = self._relocate_snapshot(conn)
+            rows = self._relocate_version_rows(conn, snapshot)
+            self._relocate_check_scale(snapshot, rows)
+        except BaseException:
+            conn.close()
+            raise
+        snapshot['conn'] = conn
+        return snapshot, rows
+
+    def _relocate_measure(self, snapshot, rows, prepared, health):
+        """Sum the healthy, still-referenced identities missing from prepare.
+
+        The quota decision must not read any cutover body.  Health comes from
+        what the preparation phase verified in the start snapshot plus the
+        post-callback rechecks, so a body fixed during preparation counts
+        (its bytes are needed) and a body still damaged at cutover does not
+        (the commitment is kept and reads stay ``CorruptBlock``).  Returns
+        the byte total and the ordered ``(identity, position)`` list to
+        catch up, each identity named once.
+        """
+        needed = []
+        seen = set()
+        for _version_id, blocks in rows:
+            for number, length, digest in blocks:
+                identity = (length, digest)
+                if identity in prepared or identity in seen:
+                    continue
+                seen.add(identity)
+                if not health.get(identity, True):
+                    # Last observed damaged during preparation and not fixed
+                    # by any callback: its commitment is still carried, so the
+                    # destination keeps the reference and reads fail exactly
+                    # as before.  Identities never seen at all (added by a
+                    # later committed write) are charged and checked by the
+                    # catch-up read itself.
+                    continue
+                    # Damaged when last checked during preparation: it still
+                    # carries a commitment, so the destination keeps the
+                    # reference and its reads fail the same way.
+                    continue
+                needed.append((identity, (number, length, digest)))
+        return sum(identity[0] for identity, _position in needed), needed
+
+    def _relocate_restore_writable(self):
+        """Undo a failed handover: the source stays writable."""
+        conn = sqlite3.connect(self.path, timeout=2)
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA synchronous=FULL')
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute(
+                'UPDATE meta SET readonly=0, relocate_in_progress=0 WHERE id=1')
+            conn.execute('COMMIT')
+        finally:
+            conn.close()
+
+    def _relocate_revoke(self):
+        """Atomically make the source read-only unless it already is."""
+        conn = sqlite3.connect(self.path, timeout=2)
+        try:
+            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA synchronous=FULL')
+            conn.execute('BEGIN IMMEDIATE')
+            readonly = conn.execute(
+                'SELECT readonly FROM meta WHERE id=1').fetchone()[0]
+            if not readonly:
+                conn.execute(
+                    'UPDATE meta SET readonly=1, relocate_in_progress=0 '
+                    'WHERE id=1')
+                conn.execute('COMMIT')
+            else:  # pragma: no cover - serialized by the in-progress guard
+                conn.execute('ROLLBACK')
+        except BaseException:
+            try:
+                conn.execute('ROLLBACK')
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _relocate_snapshot(self, db):
+        """Read the source's current version and every still-held view."""
+        current = db.execute(
+            'SELECT id, size FROM versions WHERE is_current=1').fetchone()
+        if current is None:
+            raise CorruptBlock('current version is missing')
+        held = db.execute(
+            'SELECT id, name, size FROM versions WHERE name IS NOT NULL '
+            'ORDER BY name ASC').fetchall()
+        return {
+            'current_id': current[0],
+            'current_size': current[1],
+            'held': [(name, size) for _id, name, size in held],
+            'held_ids': {name: version_id for version_id, name, _size in held},
+            'order': [(current[0], None)] + [(vid, name)
+                                             for vid, name, _size in held],
+        }
+
+    def _relocate_version_rows(self, db, snapshot):
+        """Validate geometry/commitments and return ordered block rows."""
+        rows = []
+        for version_id, name in snapshot['order']:
+            size = (snapshot['current_size'] if version_id ==
+                    snapshot['current_id'] else
+                    dict(snapshot['held'])[name])
+            expected_count = (size + self.block_size - 1) // self.block_size
+            block_rows = db.execute(
+                'SELECT number, length, digest FROM version_blocks '
+                'WHERE version_id=? ORDER BY number', (version_id,)).fetchall()
+            by_number = {number: (length, digest)
+                         for number, length, digest in block_rows}
+            blocks = []
+            for number in range(expected_count):
+                commitment = by_number.get(number)
+                if commitment is None:
+                    raise CorruptBlock(
+                        f'missing block commitment for version '
+                        f'{name or "<current>"} block {number}')
+                length, digest = commitment
+                expected_len = min(self.block_size,
+                                   size - number * self.block_size)
+                if length != expected_len:
+                    raise CorruptBlock(
+                        f'block {number} commitment length {length} does not '
+                        f'match geometry length {expected_len}')
+                if not isinstance(digest, bytes) or len(digest) != 32:
+                    raise CorruptBlock(
+                        f'block {number} has an invalid commitment digest')
+                blocks.append((number, length, digest))
+            rows.append((version_id, blocks))
+        return rows
+
+    def _relocate_check_scale(self, snapshot, rows):
+        total_refs = sum(len(blocks) for _vid, blocks in rows)
+        identities = {}
+        for _vid, blocks in rows:
+            for _number, length, digest in blocks:
+                identities[(length, digest)] = length
+        if total_refs > MAX_RELOCATE_REFS:
+            raise ValueError(
+                f'relocation supports at most {MAX_RELOCATE_REFS} logical '
+                'block references')
+        if sum(identities.values()) > MAX_RELOCATE_ORIGINAL_BYTES:
+            raise ValueError(
+                'relocation supports at most 128 MiB of distinct original '
+                'body bytes')
+
+    def _relocate_read_body(self, db, number, length, digest):
+        """Return verified plaintext, or None for a missing/corrupt body."""
+        row = db.execute('SELECT packed FROM bodies WHERE digest=?',
+                         (digest,)).fetchone()
+        if row is None:
+            return None
+        try:
+            return self._unpack(number, (digest, row[0]), length)
+        except CorruptBlock:
+            return None
+
+
     @staticmethod
     def _check_media_paths(media, *, must_not_exist):
         if type(media) is not list and type(media) is not tuple:
@@ -1403,6 +1902,13 @@ class PackedStream:
         # the content-addressed bodies table is touched; commitments and
         # versions are never modified.
         with self._db(write=True) as db:
+            # A restore is a write-back of recovery material: it must obey the
+            # same revocation as the ordinary write entry points.
+            if db.execute(
+                    'SELECT readonly FROM meta WHERE id=1').fetchone()[0]:
+                raise ReadOnlyArchive(
+                    'this archive already handed write access to a '
+                    'relocated copy')
             for length, digest, data in repairs:
                 db.execute(
                     'INSERT INTO bodies(digest, length, packed) '
