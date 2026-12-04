@@ -47,6 +47,7 @@ identity even when every shared unit it used to depend on is gone.
 
 import base64
 import hashlib
+import hmac
 import os
 import re
 import shutil
@@ -93,6 +94,45 @@ RECOVERY_MEDIA_OVERHEAD = 24 * 1024
 _RECOVERY_MAGIC = b'RP3REC01'
 _RECOVERY_SEAL_PREFIX = 'RP3-'
 _RECOVERY_CHUNK = 64 * 1024
+
+# Trusted seal / position-bound per-page forensics / offline delivery.
+#
+# The sealer and the offline receiver share a 32-byte key out of band; the
+# server that stores the witness and serves pages never sees it.  The seal is
+# a fixed-size keyed credential (well under 256 bytes) carrying the view
+# geometry and the root of a position-bound Merkle tree of page commitments.
+# The witness file (at most 1 MiB) carries the ordered commitment records and
+# the tree nodes needed to issue one <=1024-byte proof per requested page with
+# only a few fixed-size seeks/reads (well under the 16 KiB read budget).
+SEAL_KEY_LEN = 32
+MAX_SEAL_PAGES = 8_192
+MAX_SEAL_LOGICAL_BYTES = 128 * 1024 * 1024
+SEAL_CREDENTIAL_LIMIT = 256
+WITNESS_FILE_LIMIT = 1024 * 1024
+PROOF_LIMIT = 1_024
+WITNESS_READ_BUDGET = 16 * 1024
+RECEIVE_PACKET_OVERHEAD = 16
+
+_SEAL_MAGIC = b'PSSEAL01'          # 8 bytes
+_SEAL_VERSION = 1
+_SEAL_BODY_STRUCT = struct.Struct('>8sBB16sIQI32s')  # 74 bytes
+_SEAL_MAC_LEN = 32
+_SEAL_CREDENTIAL_LEN = _SEAL_BODY_STRUCT.size + _SEAL_MAC_LEN  # 106
+_SEAL_MAC_DOMAIN = b'packed-stream-seal-v1'
+
+_WITNESS_MAGIC = b'PSWIT001'       # 8 bytes
+_WITNESS_VERSION = 1
+_WITNESS_HEADER_STRUCT = _SEAL_BODY_STRUCT  # identical fixed header body
+_WITNESS_HEADER_SIZE = 96         # fixed header region (reserved tail)
+_WITNESS_RECORD_STRUCT = struct.Struct('>II32s')  # page, length, digest = 40
+_WITNESS_RECORD_SIZE = _WITNESS_RECORD_STRUCT.size
+_WITNESS_NODE_SIZE = 32
+
+_PROOF_MAGIC = b'PSPRF001'        # 8 bytes
+_PROOF_VERSION = 1
+_PROOF_HEADER_STRUCT = struct.Struct('>8sBB16sII32sB')  # 67 bytes
+_SEAL_LEAF_DOMAIN = b'PSLEAF01'
+_SEAL_PAD_LEAF = hashlib.sha256(b'packed-stream-seal-padding-v1').digest()
 
 
 class CorruptBlock(OSError):
@@ -144,6 +184,38 @@ class CompactionLimit(Exception):
 
 class ReadOnlyArchive(Exception):
     """The archive already surrendered write access to a relocated copy."""
+
+
+class WitnessMismatch(Exception):
+    """A healthy page does not match the position committed in the witness.
+
+    Raised by :meth:`PackedStream.prove_page` when the archive view's geometry
+    or the requested page's ``(length, SHA-256)`` commitment differs from the
+    witness record at that position, or when the witness lacks a valid
+    structure from which the page's proof can be issued.  It is distinct from
+    :class:`CorruptBlock`, which reports a genuinely damaged/missing requested
+    body or commitment.
+    """
+
+
+class VerifiedReceiveError(Exception):
+    """Offline verified delivery rejected the packet stream.
+
+    ``reason`` is one of ``bad_packet`` (over the packet cap, not a
+    ``(page, data, proof)`` triple, or a field of the wrong type),
+    ``out_of_range`` (a page number outside the requested interval),
+    ``bad_proof`` (a packet is not bound to this seal's position, including
+    wrong byte length, overlong/invalid proof or authentication failure) or
+    ``missing_pages`` (the input ended without every requested page).
+    """
+
+    def __init__(self, reason, detail=None):
+        self.reason = reason
+        self.detail = detail
+        message = f'verified receive rejected: {reason}'
+        if detail:
+            message = f'{message} ({detail})'
+        super().__init__(message)
 
 
 class PackedStream:
@@ -885,6 +957,228 @@ class PackedStream:
                     'length=excluded.length, packed=excluded.packed',
                     (digest, expected, zlib.compress(data)))
             return True
+
+    # ------------------------------------------------------------------
+    # Trusted sealing and keyless per-page forensics
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _check_seal_key(key):
+        if type(key) is not bytes or len(key) != SEAL_KEY_LEN:
+            raise ValueError(
+                f'seal key must be exactly {SEAL_KEY_LEN} bytes')
+
+    @staticmethod
+    def _check_witness_path(witness_path):
+        if isinstance(witness_path, (bytes, bytearray)):
+            raise ValueError('witness_path must be a str or path-like')
+        try:
+            path = os.fspath(witness_path)
+        except TypeError as exc:
+            raise ValueError('witness_path must be a file path') from exc
+        if type(path) is not str or not path:
+            raise ValueError('witness_path must be a non-empty path string')
+        parent = os.path.dirname(path) or '.'
+        if not os.path.isdir(parent):
+            raise ValueError(
+                f'witness parent directory does not exist: {parent}')
+        if os.path.lexists(path):
+            raise ValueError(f'witness path already exists: {path}')
+        return path
+
+    def seal_view(self, view, witness_path, *, key):
+        """Seal a consistent snapshot of ``view`` and write its witness file.
+
+        ``view=None`` seals the current version visible at call start; any
+        other value follows the ordinary held-view resolution rules
+        (malformed names raise ``ValueError``, unknown valid names raise
+        ``KeyError``).  The whole selected view is checked: block size,
+        logical length, the ordered per-page commitments and every page's
+        real body through the standard full-block verifier.  The returned
+        non-empty ``bytes`` seal (at most 256 bytes) is the keyed credential
+        handed to the offline receiver; the witness file (at most 1 MiB,
+        never containing archive bytes) is left with the serving side.  A
+        fresh random seal identity is minted on every call, so two sealings
+        of identical content can never be mixed.
+
+        Scale: at most 8,192 pages and 128 MiB of logical bytes, empty views
+        included.  Any corrupt/missing page, missing commitment or commitment
+        geometry mismatch raises :class:`CorruptBlock` and leaves no witness
+        file.  The archive is never modified.
+        """
+        self._check_seal_key(key)
+        path = self._check_witness_path(witness_path)
+        tmp_path = (f'{path}.seal-tmp-{os.getpid()}-'
+                    f'{os.urandom(8).hex()}')
+        try:
+            with self._db() as db:
+                version_id, size = self._resolve_view(db, view)
+                if type(size) is not int or isinstance(size, bool) or size < 0:
+                    raise CorruptBlock('invalid view logical length')
+                if size > MAX_SEAL_LOGICAL_BYTES:
+                    raise ValueError(
+                        f'sealed view exceeds {MAX_SEAL_LOGICAL_BYTES} '
+                        'logical bytes')
+                page_count = (size + self.block_size - 1) // self.block_size
+                if page_count > MAX_SEAL_PAGES:
+                    raise ValueError(
+                        f'sealed view supports at most {MAX_SEAL_PAGES} pages')
+
+                rows = db.execute(
+                    'SELECT number, length, digest FROM version_blocks '
+                    'WHERE version_id=? ORDER BY number',
+                    (version_id,)).fetchall()
+                by_number = {row[0]: (row[1], row[2]) for row in rows}
+                commitments = []
+                for number in range(page_count):
+                    record = by_number.get(number)
+                    if record is None:
+                        raise CorruptBlock(
+                            f'missing commitment for sealed page {number}')
+                    length, digest = record
+                    expected_len = min(
+                        self.block_size, size - number * self.block_size)
+                    if (type(length) is not int
+                            or isinstance(length, bool)
+                            or length != expected_len):
+                        raise CorruptBlock(
+                            f'page {number} commitment length {length} does '
+                            f'not match geometry length {expected_len}')
+                    if not isinstance(digest, bytes) or len(digest) != 32:
+                        raise CorruptBlock(
+                            f'page {number} has an invalid commitment digest')
+                    commitments.append((number, length, digest))
+
+                seal_id = os.urandom(16)
+                # Verify every real page body (and, for compacted archives,
+                # every physical unit its decoding depends on).  Only one
+                # block is decoded at a time; the stream is never buffered.
+                for number, length, digest in commitments:
+                    self._load_block(db, number, (length, digest))
+
+                root, tree_blob = _build_seal_tree(seal_id, commitments)
+
+            # Build the keyed credential before touching the witness path, so
+            # every failure leaves no witness file at all.
+            body = _SEAL_BODY_STRUCT.pack(
+                _SEAL_MAGIC, _SEAL_VERSION, 0, seal_id,
+                self.block_size, size, page_count, root)
+            mac = hmac.new(
+                key, _SEAL_MAC_DOMAIN + body, hashlib.sha256).digest()
+            seal = body + mac
+            if not seal or len(seal) > SEAL_CREDENTIAL_LIMIT:
+                raise ValueError('seal credential exceeds the 256-byte limit')
+
+            header = _WITNESS_HEADER_STRUCT.pack(
+                _WITNESS_MAGIC, _WITNESS_VERSION, 0, seal_id,
+                self.block_size, size, page_count, root)
+            header += b'\x00' * (_WITNESS_HEADER_SIZE - len(header))
+            record_blob = b''.join(
+                _WITNESS_RECORD_STRUCT.pack(number, length, digest)
+                for number, length, digest in commitments)
+            witness_size = (
+                _WITNESS_HEADER_SIZE + len(record_blob) + len(tree_blob))
+            if witness_size > WITNESS_FILE_LIMIT:
+                raise ValueError(
+                    f'witness file would be {witness_size} bytes, exceeding '
+                    f'the {WITNESS_FILE_LIMIT}-byte limit')
+
+            # Materialize via a private temp file in the same directory and
+            # atomically publish it only after every verification succeeded;
+            # the contracted final path did not exist on entry.
+            with open(tmp_path, 'wb') as handle:
+                handle.write(header)
+                handle.write(record_blob)
+                handle.write(tree_blob)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            return seal
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def prove_page(self, view, page, witness):
+        """Serve one verified page proof for a seal's witness.
+
+        The server holds the witness and has no key.  The archive's ordinary
+        view resolution selects the version (``None`` = current); the request
+        page's real body and its physical dependencies are verified through
+        the standard loader, and the archive position is compared with the
+        commitment the witness records for that position (including block
+        size and view logical length, so a later version still serves a
+        sealed page whenever that geometry and commitment match).
+
+        Returns ``(page, data, proof)`` where ``data`` is the complete
+        uncompressed page and ``proof`` is a non-empty bytes value of at
+        most 1,024 bytes.  Only a few fixed-size ``seek``/``read`` calls hit
+        the witness file (at most 16 KiB of returned bytes per request),
+        independent of the file's current position.
+
+        A damaged/missing requested body or bad commitment geometry raises
+        :class:`CorruptBlock`; unrelated damaged pages never matter.  A
+        healthy page whose commitment/geometry does not match the witness
+        position, or a witness without valid proof structure, raises
+        :class:`WitnessMismatch`.  Bad view names/ranges/parameters raise
+        ``ValueError``; a syntactically valid but unknown held view raises
+        ``KeyError``.
+        """
+        if type(page) is not int or isinstance(page, bool) or page < 0:
+            raise ValueError(
+                'page must be a nonnegative integer (booleans are not '
+                'integers)')
+        with self._db() as db:
+            version_id, size = self._resolve_view(db, view)
+            page_count = (size + self.block_size - 1) // self.block_size
+            if page >= page_count:
+                raise ValueError(
+                    f'page {page} is outside the selected view '
+                    f'({page_count} pages)')
+
+            commitment = db.execute(
+                'SELECT length, digest FROM version_blocks '
+                'WHERE version_id=? AND number=?',
+                (version_id, page)).fetchone()
+            if commitment is None:
+                raise CorruptBlock(f'missing commitment for page {page}')
+            archive_len, archive_digest = commitment
+            expected_len = min(
+                self.block_size, size - page * self.block_size)
+            if (type(archive_len) is not int
+                    or isinstance(archive_len, bool)
+                    or archive_len != expected_len
+                    or not isinstance(archive_digest, bytes)
+                    or len(archive_digest) != 32):
+                raise CorruptBlock(
+                    f'page {page} commitment geometry is invalid')
+
+            seal_id, wit_block_size, wit_size, wit_page_count, wit_root = \
+                _read_witness_header(witness)
+            if (wit_block_size != self.block_size
+                    or wit_size != size
+                    or wit_page_count != page_count):
+                raise WitnessMismatch(
+                    'witness geometry does not match the selected view')
+
+            wit_number, wit_len, wit_digest = _read_witness_record(
+                witness, wit_page_count, page)
+            if (wit_number != page or wit_len != archive_len
+                    or wit_digest != archive_digest):
+                raise WitnessMismatch(
+                    f'page {page} commitment does not match the witness '
+                    'position')
+
+            # Authorization and commitment alignment established; now verify
+            # the requested page's real persisted body and dependencies.
+            data = self._load_block(
+                db, page, (archive_len, archive_digest))
+
+            proof = _build_page_proof(
+                witness, seal_id, wit_page_count, wit_root,
+                page, archive_len, archive_digest)
+            return page, data, proof
 
     # ------------------------------------------------------------------
     # Maintenance compaction with shared physical payload units
@@ -2790,3 +3084,390 @@ class PackedStream:
             if snapshot is not None:
                 snapshot.close()
             self._export_clean_scratch(scratch)
+
+
+# ---------------------------------------------------------------------------
+# Seal/witness/proof binary protocol and the offline verified receiver
+# ---------------------------------------------------------------------------
+def _seal_leaf_hash(seal_id, number, length, digest):
+    """Position-bound Merkle leaf: identity + exact position + commitment."""
+    return hashlib.sha256(
+        _SEAL_LEAF_DOMAIN + seal_id
+        + struct.pack('>II', number, length) + digest).digest()
+
+
+def _seal_tree_depth(page_count):
+    """Power-of-two leaf count and Merkle depth for ``page_count`` pages."""
+    leaf_count = 1 << (page_count - 1).bit_length() if page_count else 1
+    return leaf_count, leaf_count.bit_length() - 1
+
+
+def _build_seal_tree(seal_id, commitments):
+    """Build the heap-indexed Merkle tree blob and return ``(root, blob)``.
+
+    Node ``i`` (1-based) occupies 32 bytes at ``i * 32`` in the blob; leaf
+    ``p`` lives at index ``leaf_count + p``.  Unused padding leaves carry a
+    fixed domain constant.  The blob is also the tree region persisted in the
+    witness, so proof extraction is a handful of fixed-size seeks.
+    """
+    page_count = len(commitments)
+    leaf_count, _depth = _seal_tree_depth(page_count)
+    blob = bytearray((2 * leaf_count + 1) * _WITNESS_NODE_SIZE)
+    for number, length, digest in commitments:
+        leaf = _seal_leaf_hash(seal_id, number, length, digest)
+        start = (leaf_count + number) * _WITNESS_NODE_SIZE
+        blob[start:start + _WITNESS_NODE_SIZE] = leaf
+    pad_start = (leaf_count + page_count) * _WITNESS_NODE_SIZE
+    pad_end = (leaf_count + leaf_count) * _WITNESS_NODE_SIZE
+    blob[pad_start:pad_end] = _SEAL_PAD_LEAF * (leaf_count - page_count)
+    for index in range(leaf_count - 1, 0, -1):
+        left = bytes(blob[(2 * index) * 32:(2 * index + 1) * 32])
+        right = bytes(blob[(2 * index + 1) * 32:(2 * index + 2) * 32])
+        node = hashlib.sha256(left + right).digest()
+        start = index * _WITNESS_NODE_SIZE
+        blob[start:start + _WITNESS_NODE_SIZE] = node
+    root = bytes(blob[_WITNESS_NODE_SIZE:2 * _WITNESS_NODE_SIZE])
+    return root, bytes(blob)
+
+
+def _witness_read_exact(witness, size):
+    """Read exactly ``size`` bytes from a caller-provided binary file."""
+    try:
+        chunk = witness.read(size)
+    except OSError as exc:
+        raise WitnessMismatch('witness read failed') from exc
+    if not isinstance(chunk, (bytes, bytearray)) or len(chunk) != size:
+        raise WitnessMismatch('witness is truncated or unreadable')
+    return bytes(chunk)
+
+
+def _read_witness_header(witness):
+    """Seek to the witness start and parse/validate its fixed header."""
+    try:
+        witness.seek(0, os.SEEK_SET)
+    except (OSError, ValueError, AttributeError) as exc:
+        raise WitnessMismatch('witness does not support seek') from exc
+    raw = _witness_read_exact(witness, _WITNESS_HEADER_SIZE)
+    try:
+        (magic, version, flags, seal_id, block_size, logical_size,
+         page_count, root) = _WITNESS_HEADER_STRUCT.unpack(
+            raw[:_WITNESS_HEADER_STRUCT.size])
+    except struct.error as exc:
+        raise WitnessMismatch('invalid witness header') from exc
+    if magic != _WITNESS_MAGIC or version != _WITNESS_VERSION \
+            or flags != 0 or len(seal_id) != 16 or len(root) != 32:
+        raise WitnessMismatch('invalid witness header')
+    if (not 1 <= block_size <= MAX_BLOCK
+            or logical_size > MAX_SEAL_LOGICAL_BYTES
+            or page_count > MAX_SEAL_PAGES):
+        raise WitnessMismatch('witness geometry is outside the supported limits')
+    expected_pages = (
+        0 if logical_size == 0
+        else (logical_size + block_size - 1) // block_size)
+    if page_count != expected_pages:
+        raise WitnessMismatch('inconsistent witness geometry')
+    return seal_id, block_size, logical_size, page_count, root
+
+
+def _read_witness_record(witness, page_count, page):
+    """Seek to one fixed-stride commitment record and parse it."""
+    offset = (_WITNESS_HEADER_SIZE
+              + page * _WITNESS_RECORD_SIZE)
+    try:
+        witness.seek(offset, os.SEEK_SET)
+    except (OSError, ValueError, AttributeError) as exc:
+        raise WitnessMismatch('witness does not support seek') from exc
+    raw = _witness_read_exact(witness, _WITNESS_RECORD_SIZE)
+    try:
+        number, length, digest = _WITNESS_RECORD_STRUCT.unpack(raw)
+    except struct.error as exc:
+        raise WitnessMismatch('invalid witness commitment record') from exc
+    if number != page or len(digest) != 32:
+        raise WitnessMismatch('witness commitment record is inconsistent')
+    if length < 0 or length > MAX_BLOCK:
+        raise WitnessMismatch('witness commitment length is invalid')
+    return number, length, digest
+
+
+def _build_page_proof(witness, seal_id, page_count, root, page,
+                       length, digest):
+    """Extract the Merkle path for one page and encode its proof bytes."""
+    leaf_count, depth = _seal_tree_depth(page_count)
+    tree_offset = (_WITNESS_HEADER_SIZE
+                    + page_count * _WITNESS_RECORD_SIZE)
+    index = leaf_count + page
+    accumulator = _seal_leaf_hash(seal_id, page, length, digest)
+    siblings = []
+    for _level in range(depth):
+        sibling_index = index ^ 1
+        offset = tree_offset + sibling_index * _WITNESS_NODE_SIZE
+        try:
+            witness.seek(offset, os.SEEK_SET)
+        except (OSError, ValueError, AttributeError) as exc:
+            raise WitnessMismatch('witness does not support seek') from exc
+        sibling = _witness_read_exact(witness, _WITNESS_NODE_SIZE)
+        siblings.append(sibling)
+        if index & 1:
+            accumulator = hashlib.sha256(sibling + accumulator).digest()
+        else:
+            accumulator = hashlib.sha256(accumulator + sibling).digest()
+        index >>= 1
+    if not hmac.compare_digest(accumulator, root):
+        raise WitnessMismatch(
+            'witness Merkle tree does not authenticate its header root')
+    proof = _PROOF_HEADER_STRUCT.pack(
+        _PROOF_MAGIC, _PROOF_VERSION, 0, seal_id,
+        page, length, digest, len(siblings))
+    proof += b''.join(siblings)
+    if not proof or len(proof) > PROOF_LIMIT:
+        raise WitnessMismatch('issued proof is empty or too long')
+    # The witness read budget counts every payload byte returned by read();
+    # this path uses at most header + one record + depth * 32 bytes.
+    return proof
+
+
+def _parse_receive_seal(seal, key):
+    """Authenticate and parse the receiver's seal credential.
+
+    Returns ``(seal_id, block_size, logical_size, page_count, root)`` or
+    raises ``ValueError`` for any shape/authentication/geometry problem.
+    """
+    if type(seal) is not bytes or not seal:
+        raise ValueError(
+            'seal must be the non-empty bytes credential returned by '
+            'PackedStream.seal_view')
+    if len(seal) != _SEAL_CREDENTIAL_LEN:
+        raise ValueError('seal has an invalid length')
+    body = seal[:-_SEAL_MAC_LEN]
+    mac = seal[-_SEAL_MAC_LEN:]
+    expected_mac = hmac.new(
+        key, _SEAL_MAC_DOMAIN + body, hashlib.sha256).digest()
+    if not hmac.compare_digest(mac, expected_mac):
+        raise ValueError('seal could not be authenticated with key')
+    try:
+        (magic, version, flags, seal_id, block_size, logical_size,
+         page_count, root) = _SEAL_BODY_STRUCT.unpack(body)
+    except struct.error as exc:
+        raise ValueError('invalid seal structure') from exc
+    if magic != _SEAL_MAGIC or version != _SEAL_VERSION or flags != 0:
+        raise ValueError('unsupported seal format version')
+    if (len(seal_id) != 16 or len(root) != 32
+            or not 1 <= block_size <= MAX_BLOCK
+            or logical_size > MAX_SEAL_LOGICAL_BYTES
+            or page_count > MAX_SEAL_PAGES):
+        raise ValueError('seal geometry is outside the supported limits')
+    expected_pages = (
+        0 if logical_size == 0
+        else (logical_size + block_size - 1) // block_size)
+    if page_count != expected_pages:
+        raise ValueError('seal geometry is internally inconsistent')
+    return seal_id, block_size, logical_size, page_count, root
+
+
+def _verify_receive_proof(seal_info, packet_page, data, proof):
+    """Independently verify one packet against the authenticated seal.
+
+    Raises :class:`VerifiedReceiveError` with ``reason='bad_proof'`` on any
+    binding, length, digest, proof-shape or Merkle-root failure.
+    """
+    seal_id, block_size, logical_size, page_count, seal_root = seal_info
+    header_size = _PROOF_HEADER_STRUCT.size
+    if type(proof) is not bytes or len(proof) == 0 \
+            or len(proof) > PROOF_LIMIT or len(proof) < header_size:
+        raise VerifiedReceiveError('bad_proof', 'proof has an invalid length')
+    try:
+        (magic, version, flags, proof_seal_id, proof_page, proof_len,
+         proof_digest, path_len) = _PROOF_HEADER_STRUCT.unpack_from(proof, 0)
+    except struct.error as exc:
+        raise VerifiedReceiveError('bad_proof', 'malformed proof') from exc
+    if magic != _PROOF_MAGIC or version != _PROOF_VERSION or flags != 0:
+        raise VerifiedReceiveError('bad_proof', 'unsupported proof format')
+    if proof_seal_id != seal_id:
+        raise VerifiedReceiveError(
+            'bad_proof', 'proof belongs to a different sealing identity')
+    if proof_page != packet_page:
+        raise VerifiedReceiveError(
+            'bad_proof', 'proof position does not match the packet page')
+    if not isinstance(proof_digest, bytes) or len(proof_digest) != 32:
+        raise VerifiedReceiveError('bad_proof', 'invalid proof commitment')
+    geometry_len = (
+        min(block_size, logical_size - packet_page * block_size)
+        if packet_page < page_count else -1)
+    if proof_len != geometry_len:
+        raise VerifiedReceiveError(
+            'bad_proof', 'proof page length disagrees with seal geometry')
+    if type(data) is not bytes or len(data) != proof_len:
+        raise VerifiedReceiveError(
+            'bad_proof', 'packet data length does not match the sealed page')
+    if hashlib.sha256(data).digest() != proof_digest:
+        raise VerifiedReceiveError('bad_proof', 'page body digest mismatch')
+
+    leaf_count, depth = _seal_tree_depth(page_count)
+    if path_len != depth or len(proof) != header_size + depth * _WITNESS_NODE_SIZE:
+        raise VerifiedReceiveError('bad_proof', 'Merkle path length mismatch')
+
+    accumulator = _seal_leaf_hash(
+        proof_seal_id, proof_page, proof_len, proof_digest)
+    position = leaf_count + packet_page
+    cursor = header_size
+    for _level in range(depth):
+        sibling = proof[cursor:cursor + _WITNESS_NODE_SIZE]
+        cursor += _WITNESS_NODE_SIZE
+        if len(sibling) != _WITNESS_NODE_SIZE:
+            raise VerifiedReceiveError('bad_proof', 'truncated Merkle path')
+        if position & 1:
+            accumulator = hashlib.sha256(sibling + accumulator).digest()
+        else:
+            accumulator = hashlib.sha256(accumulator + sibling).digest()
+        position >>= 1
+    if not hmac.compare_digest(accumulator, seal_root):
+        raise VerifiedReceiveError('bad_proof', 'proof does not bind to the seal root')
+
+
+def _pwrite_all(fd, data, offset):
+    """Write all of ``data`` at ``offset`` on a regular file descriptor."""
+    view = memoryview(data)
+    written_total = 0
+    while written_total < len(data):
+        written = os.pwrite(fd, view[written_total:], offset + written_total)
+        if written <= 0:
+            raise OSError('short write to receive staging file')
+        written_total += written
+    view.release()
+
+
+def receive_verified(target, seal, key, *, first, count, packets):
+    """Verify an out-of-order/retransmitted page batch and deliver one file.
+
+    The receiver needs only the key, the key-authenticated ``seal`` returned
+    by :meth:`PackedStream.seal_view` and the forward-only iterable of
+    ``(page, data, proof)`` packets produced by
+    :meth:`PackedStream.prove_page`; it opens no archive and no witness.
+
+    ``[first, first + count)`` is a consecutive range of seal pages inside
+    the sealed page count (``count=0`` delivers an empty file).  At most
+    ``2 * count + 16`` packets are consumed, and *every* yielded packet is
+    independently verified even after all required pages have arrived; the
+    iterator is drained to normal completion.  Valid out-of-order delivery
+    and retransmissions succeed; pages are laid out by sealed geometry in a
+    single staging file in the target directory and atomically renamed into
+    place only after the complete set is verified.  While paused, other
+    processes keep seeing the old target (or absence).  Any rejection or
+    iterator failure leaves the formal target untouched and removes every
+    staging file.
+
+    Returns the number of delivered bytes.  Contract/seal/key/range problems
+    raise ``ValueError`` before any packet is fetched; packet-level failures
+    raise :class:`VerifiedReceiveError` with ``reason`` in
+    ``bad_packet``/``out_of_range``/``bad_proof``/``missing_pages``; an
+    exception raised by the input iterator propagates unchanged.
+    """
+    PackedStream._check_seal_key(key)
+    if type(first) is not int or isinstance(first, bool) or first < 0:
+        raise ValueError(
+            'first must be a nonnegative integer (booleans are not '
+            'integers)')
+    if type(count) is not int or isinstance(count, bool) or count < 0:
+        raise ValueError(
+            'count must be a nonnegative integer (booleans are not '
+            'integers)')
+    # Authenticate the seal before touching the packet iterable.
+    seal_info = _parse_receive_seal(seal, key)
+    _seal_id, block_size, logical_size, page_count, _root = seal_info
+    if first + count > page_count:
+        raise ValueError(
+            f'requested page interval [{first}, {first + count}) is outside '
+            f'the sealed {page_count} pages')
+
+    if isinstance(target, (bytes, bytearray)):
+        raise ValueError('target must be a str or path-like')
+    try:
+        target_path = os.fspath(target)
+    except TypeError as exc:
+        raise ValueError('target must be a file path') from exc
+    if type(target_path) is not str or not target_path:
+        raise ValueError('target path must be a non-empty path string')
+    target_parent = os.path.dirname(os.path.abspath(target_path))
+    if not os.path.isdir(target_parent):
+        raise ValueError(
+            f'target parent directory does not exist: {target_parent}')
+
+    try:
+        packet_iter = iter(packets)
+    except TypeError as exc:
+        raise ValueError('packets must be a forward-only iterable') from exc
+
+    def sealed_page_length(page):
+        return min(block_size, logical_size - page * block_size)
+
+    delivered_bytes = sum(
+        sealed_page_length(page)
+        for page in range(first, first + count))
+    packet_cap = 2 * count + RECEIVE_PACKET_OVERHEAD
+    staging_path = os.path.join(
+        target_parent,
+        f'.{os.path.basename(target_path)}.recv-'
+        f'{os.getpid()}-{os.urandom(8).hex()}.tmp')
+
+    fd = None
+    committed = False
+    received = set()
+    seen = 0
+    try:
+        fd = os.open(staging_path, os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                     0o600)
+        for packet in packet_iter:
+            seen += 1
+            if seen > packet_cap:
+                raise VerifiedReceiveError(
+                    'bad_packet',
+                    f'more than {packet_cap} packets for count={count}')
+            if type(packet) is not tuple or len(packet) != 3:
+                raise VerifiedReceiveError(
+                    'bad_packet',
+                    'each packet must be a (page, data, proof) triple')
+            page, data, proof = packet
+            if type(page) is not int or isinstance(page, bool):
+                raise VerifiedReceiveError(
+                    'bad_packet', 'packet page number must be an integer')
+            if not isinstance(data, bytes):
+                raise VerifiedReceiveError(
+                    'bad_packet', 'packet data must be bytes')
+            if not isinstance(proof, bytes):
+                raise VerifiedReceiveError(
+                    'bad_packet', 'packet proof must be bytes')
+            if not (first <= page < first + count):
+                raise VerifiedReceiveError(
+                    'out_of_range',
+                    f'page {page} is outside [{first}, {first + count})')
+            # Every binding/length/digest/root check is independently done.
+            _verify_receive_proof(seal_info, page, data, proof)
+            offset = (page - first) * block_size
+            _pwrite_all(fd, data, offset)
+            received.add(page)
+
+        missing = [page for page in range(first, first + count)
+                   if page not in received]
+        if missing:
+            preview = missing[:8]
+            raise VerifiedReceiveError(
+                'missing_pages',
+                f'{len(missing)} requested page(s) absent, e.g. {preview}')
+
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(staging_path, target_path)
+        committed = True
+        return delivered_bytes
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not committed:
+            try:
+                os.unlink(staging_path)
+            except FileNotFoundError:
+                pass

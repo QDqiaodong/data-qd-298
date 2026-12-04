@@ -28,6 +28,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest test_packed_recovery -v
 .venv/bin/python -B -m unittest test_packed_relocate -v
 .venv/bin/python -B -m unittest test_packed_compact -v
+.venv/bin/python -B -m unittest test_packed_seal -v
 .venv/bin/python -B demo.py
 ```
 
@@ -51,7 +52,12 @@ rollback and the 384-block 64 KiB catch-up run) live in
 shared-prefix fixture with the 3 MiB/8 MiB limits, real shared-unit damage,
 export reporting and point repair, plus the `damage_payload` storage-layout
 helper used to fault a real payload unit) live in
-`test_packed_compact.py`.
+`test_packed_compact.py`. The trusted-seal scenarios (the block-4
+`ABCD|WXYZ|ABCD|mn` position-binding story with real WXYZ damage, a
+subprocess-only receiver, reverse/retransmit delivery with pause-time target
+and staging checks, the 384-block 64 KiB witness/read-budget/streaming-memory
+run and the compacted shared-unit fault case) live in `test_packed_seal.py`.
+All modules are discovered by `python3 -B -m unittest discover`.
 
 ## Fixed read views
 
@@ -264,6 +270,150 @@ trigger `emit`, even when the damage is in their last block. On a receiver
 exception the caller receives that exact exception; requests that did not get
 a successful `final=True` must be discarded by the receiver, and the export
 leaves no files behind.
+
+## Trusted sealing, keyless page proofs and offline delivery
+
+This workflow separates three parties and two secret/material channels:
+
+* The **trusted sealing party** owns the archive and a 32-byte `key`. It calls
+  `stream.seal_view(view, witness_path, key=key)` for a consistent snapshot
+  (`view=None` seals the current version at call start; a name uses the normal
+  held-view rules). The call verifies block size, logical length, the ordered
+  per-page commitments and every page's real body, then returns a small
+  non-empty **`seal` `bytes` credential** (106 bytes in the current format,
+  within the 256-byte limit) and writes an ordinary **witness file**
+  (`witness_path`, at most 1 MiB) containing the commitments and a
+  position-bound Merkle tree — never archive page bytes. Every sealing mints a
+  fresh random identity, so two sealings of identical content cannot be mixed.
+  A bad/missing page or a commitment geometry error raises `CorruptBlock` and
+  leaves no witness file. The archive is not modified.
+* The **offline receiver** receives **`seal` and `key` together over the
+  parties' existing trusted channel** (the key is never stored in the seal or
+  witness). It needs no archive, no witness file and no network trust in the
+  server.
+* The **archive serving service** keeps the **witness file** and the archive
+  (the witness is left with it by the operator). It has **no key**. For each
+  requested page it calls `stream.prove_page(view, page, witness_file)`, which
+  verifies that page's real body and dependencies, checks the archive position
+  against the witness commitment (block size, view logical length and the
+  page `(length, SHA-256)` must match — so a later version still serves a
+  sealed page when that position is unchanged), and returns
+  `(page, data, proof)` with `proof` a non-empty `bytes` of at most 1,024
+  bytes. A single proof reads at most a few hundred bytes through seek/read
+  (the contracted budget is 16 KiB); unrelated damaged pages never block it.
+  A damaged requested page raises `CorruptBlock`; a healthy page whose
+  commitment/geometry disagrees with the witness position, or an unusable
+  witness, raises `WitnessMismatch`; unknown valid view names raise
+  `KeyError` and bad page numbers/parameters raise `ValueError`.
+
+The receiver then calls the module-level
+`receive_verified(target, seal, key, *, first, count, packets)`. `packets` is
+a single forward-only iterable of `(page, data, proof)` triples (at most
+`2*count + 16`); packets may arrive out of order and be retransmitted. Every
+packet is independently checked against the key-authenticated seal: the proof
+binds the random sealing identity, the **specified page number**, the exact
+page length and the page SHA-256 to the seal's Merkle root. Packets from
+another sealing, or a proof from one identical-content page relabeled as
+another position, are rejected with `VerifiedReceiveError(reason='bad_proof')`.
+Pages are written into one staging file in the target's directory at their
+sealed geometry offsets; the formal target is atomically replaced only after
+the whole requested interval is present and every yielded packet (including
+packets after completion) has verified and the iterator ended normally.
+While the batch is paused, other processes keep seeing the old target or its
+absence; on any failure or iterator exception the target is untouched (an
+existing file keeps its bytes, a missing path stays missing) and staging is
+removed. The return value is the delivered byte count.
+
+The following example is runnable as-is (it uses a temporary database and a
+32-byte key; in production generate the key with `os.urandom(32)` and hand it
+to the receiver through the already-trusted channel):
+
+```python
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from packed_stream import (
+    PackedStream, VerifiedReceiveError, receive_verified,
+)
+
+KEY = bytes(range(32))  # exactly 32 bytes; exchange out of band, never embed
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    db = root / "archive.db"
+    witness_path = root / "night.witness"
+
+    # Sealing side: pin the view, then seal its verified snapshot.
+    stream = PackedStream(db, block_size=4)
+    stream.replace(io.BytesIO(b"ABCDWXYZABCDmn"))  # ABCD|WXYZ|ABCD|mn
+    stream.hold("night")
+    seal = stream.seal_view("night", witness_path, key=KEY)
+    print("seal bytes:", len(seal),
+          "witness bytes:", witness_path.stat().st_size)
+    # Hand `seal` + KEY to the offline receiver; leave witness_path with
+    # the serving service. Neither file contains the key or page bodies.
+
+    # Serving side (no key): one proof per requested page.
+    def prove(page):
+        with open(witness_path, "rb") as witness:  # seek/read binary file
+            return stream.prove_page("night", page, witness)
+
+    page0 = prove(0)
+    page2 = prove(2)
+    page3 = prove(3)
+
+    # Receiver: pages [2, 4) = ABCD + mn; reverse order + one retransmission.
+    target = root / "delivery.bin"
+    delivered = receive_verified(
+        target, seal, KEY, first=2, count=2,
+        packets=[page3, page2, page3])
+    print("delivered:", delivered, target.read_bytes())
+
+    # Failure handling: a page-0 proof relabeled as page 2 is bad_proof.
+    guarded = root / "guarded.bin"
+    guarded.write_bytes(b"keep-me")          # a pre-existing formal target
+    try:
+        receive_verified(guarded, seal, KEY, first=2, count=1,
+                         packets=[(2, page0[1], page0[2])])
+    except VerifiedReceiveError as exc:
+        print("rejected reason:", exc.reason)
+    print("guarded target kept:", guarded.read_bytes())
+
+    # Recover with a fresh complete batch of genuine packets. The call is
+    # all-or-nothing, so retrying after a rejection is safe.
+    delivered = receive_verified(
+        guarded, seal, KEY, first=2, count=1, packets=[page2])
+    print("retry delivered:", delivered, guarded.read_bytes())
+```
+
+Typical output:
+
+```text
+seal bytes: 106 witness bytes: 544
+delivered: 6 b'ABCDmn'
+rejected reason: bad_proof
+guarded target kept: b'keep-me'
+retry delivered: 4 b'ABCD'
+```
+
+Handling a `VerifiedReceiveError`:
+
+| `reason` | Meaning | What to do |
+|---|---|---|
+| `bad_packet` | More than `2*count+16` packets, a packet is not a `(page, data, proof)` tuple, or a field has the wrong type (booleans are not integers) | Fix the batch framing/producer; do not feed malformed packets to another call |
+| `out_of_range` | A packet's page number is outside `[first, first+count)` | Correct the selection or discard packets for other pages |
+| `bad_proof` | The packet is not bound to this key-authenticated seal and position (foreign sealing, relabeled identical page, wrong/overlong proof, tampered bytes) | Discard the batch and re-request pages from the witness/seal matching this `seal`; the formal target was not replaced |
+| `missing_pages` | The iterator ended before every requested page arrived | Re-run with a fresh forward-only packet iterable containing the missing pages (valid retransmissions/order do not matter) |
+
+A `ValueError` from `receive_verified` (bad `first`/`count` types or range,
+key not exactly 32 bytes, or a `seal` that fails key authentication) is a
+contract/credential problem raised **before** any packet is fetched; an
+exception raised by the caller's packet iterator propagates unchanged. The
+same 8 MiB Python-allocation budget measured for the 64 KiB-block acceptance
+run holds for `seal_view`, a single `prove_page` and `receive_verified`
+(peaks around 0.4 MiB with on-demand packets); the scale caps are 8,192
+pages and 128 MiB of logical bytes per seal, empty views included.
 
 ## Recovery packs (three capped media plus a seal)
 
@@ -694,7 +844,7 @@ repeat repair: False
 
 | Exception | Meaning | What to do |
 |---|---|---|
-| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type (booleans are not integers), edit shape/order/count, fragment outside the new length, an uncovered expansion gap, an `export_ranges` input whose shape/IDs/ranges/caps are invalid, a recovery-pack input whose `media`/`seal`/`fault_groups` shape, path distinctness/existence, group cardinality, duplicate identity or exact-once coverage is wrong, or a `relocate` input (`max_catchup_bytes`, `on_body`, target path/parent/existing sidecars) or relocation scale outside the contract | Fix the arguments/input; no state is changed by the rejected call and no receiver callback runs (a failed `make_recovery_pack` leaves no media paths; a rejected `relocate` leaves no target/temp file) |
+| `ValueError` | Contract violation: bad block size, view name/grammar, range or integer type (booleans are not integers), edit shape/order/count, fragment outside the new length, an uncovered expansion gap, an `export_ranges` input whose shape/IDs/ranges/caps are invalid, a recovery-pack input whose `media`/`seal`/`fault_groups` shape, path distinctness/existence, group cardinality, duplicate identity or exact-once coverage is wrong, or a `relocate` input (`max_catchup_bytes`, `on_body`, target path/parent/existing sidecars) or relocation scale outside the contract; for the seal workflow: a key that is not exactly 32 `bytes`, an existing/empty `witness_path` or missing parent, a bad `prove_page` page number/type, or a `receive_verified` `first`/`count` (booleans rejected), an interval outside the sealed page count, a missing target parent, or a `seal` that fails key authentication | Fix the arguments/input; no state is changed by the rejected call and no receiver callback runs (a failed `make_recovery_pack` leaves no media paths; a rejected `relocate` leaves no target/temp file; a failed `seal_view` leaves no witness file; a `receive_verified` `ValueError` is raised before any packet is fetched) |
 | `KeyError` | A syntactically valid view name is not currently held (read with `view=...`, `release`, or `repair`) | `hold(name)` first or check the name |
 | `CapacityExceeded` | The **final** set of bodies referenced by the new current version plus all held views contains more distinct `(length, SHA-256)` identities than `max_bodies` (corrupt/missing but referenced bodies still count) | Raise `max_bodies` or `release` unneeded views; the publish is rolled back atomically |
 | `CutoverLimit` | A `relocate` call would need more than `max_catchup_bytes` of healthy, still-referenced bodies that the prepared copy lacks (`.needed`/`.limit` carry the numbers) | Retry in the next maintenance window, raise the quota, or release/repair views first; the source stays writable and no target/temp file is left |
@@ -705,6 +855,11 @@ repeat repair: False
 | `RecoveryUnavailable` with `.reason='cross_domain_damage'` | The bodies currently failing verification belong to more than one sealed fault group | Treat this as a multi-domain incident; the pack cannot atomically repair it, and the damage persists after reopen |
 | `RecoveryUnavailable` with `.reason='invalid_reconstruction'` | The damaged identities are in one domain but the available media capsules contain no candidate passing the original length/SHA-256 commitments | Use another matching medium set/seal or rebuild the pack from a healthy archive; no partial repair is committed |
 | `RecoveryMismatch` | At restore the archive's content identity (block size, current + held view names, logical lengths, per-offset commitments; a missing commitment counts too) differs from the sealed pack | Re-prepare the pack for the current archive; restore never writes the pack's old commitments back |
+| `WitnessMismatch` | `prove_page` found a healthy requested page whose block size/view logical length/`(length, SHA-256)` commitment does not match the witness record at that position (e.g. the archive moved to a different version), or the witness file lacks a valid header/record/Merkle structure for the page | Use a witness matching the view/version, or re-seal the current snapshot; the server issues no proof for that position |
+| `VerifiedReceiveError` with `.reason='bad_packet'` | `receive_verified` got more than `2*count+16` packets, a packet that is not a `(page, data, proof)` tuple, or a field with the wrong type (booleans are not integers) | Fix the packet framing/producer; no target byte is replaced |
+| `VerifiedReceiveError` with `.reason='out_of_range'` | A packet's page number is outside the requested `[first, first+count)` interval | Correct `first`/`count` or drop foreign pages |
+| `VerifiedReceiveError` with `.reason='bad_proof'` | A packet fails independent binding to the key-authenticated seal at its claimed position: another sealing identity, a relabeled identical page, data/proof length mismatch, overlong/malformed proof or Merkle/root mismatch | Discard the batch and re-request the matching page proofs; the formal target stays as it was |
+| `VerifiedReceiveError` with `.reason='missing_pages'` | The packet iterator ended normally but the interval is not fully covered | Re-run with a fresh iterator supplying the missing pages; out-of-order and valid retransmissions are accepted |
 
 `CapacityExceeded` is a quota/accounting rejection, **not** data corruption: no
 block health changes and the pre-publish version remains readable after
@@ -751,4 +906,8 @@ file and carries only the bodies its final versions reference; callbacks never
 run while a source lock is held and may block on other processes.
 
 Integrity checks detect corruption; they do not authenticate an untrusted
-database.
+database. The seal workflow adds the missing authentication boundary for the
+offline path: the keyed `seal` authenticates the position-bound Merkle root
+and geometry, and every delivered packet is verified against that root by the
+receiver without touching the archive or witness, so a compromised or
+version-confused serving side cannot mix seals or relabel identical pages.
