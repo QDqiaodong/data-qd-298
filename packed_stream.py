@@ -30,6 +30,19 @@ archive while a receiver is paused; the export keeps emitting the frozen
 bytes while ordinary reads afterwards observe the new version.  No held view
 is created or released by an export, and the scratch directory is always
 empty again when the call returns or raises.
+
+``compact`` rewrites an archive during a maintenance window into a smaller
+schema-v3 database.  Logical identity stays the full uncompressed length plus
+SHA-256, but distinct bodies may share real persisted bytes: full blocks with
+a common leading prefix are stored as one self-contained zlib "leader" unit
+plus one compressed XOR-delta unit per other member, all normalised through
+``payload_units``/``body_codings``/``body_units``.  Every reference and body is
+verified against its original commitments during compaction, unreferenced
+bodies are dropped, and the result is one self-contained SQLite main file.
+``payload_units(view, block)`` maps a logical block to the physical units its
+decoding really needs, so an operator can see which blocks a single damaged
+unit affects; point ``repair`` with a correct full block always restores that
+identity even when every shared unit it used to depend on is gone.
 """
 
 import base64
@@ -54,6 +67,15 @@ MAX_EXPORT_OUTPUT_BYTES = 1024 * 1024 * 1024
 MAX_RELOCATE_REFS = 8_192
 MAX_RELOCATE_ORIGINAL_BYTES = 128 * 1024 * 1024
 MAX_CATCHUP_BYTES = 128 * 1024 * 1024
+
+# Compaction limits (see PackedStream.compact).
+COMPACT_MIN_BYTES = 4 * 1024
+COMPACT_MAX_BYTES = 256 * 1024 * 1024
+MAX_COMPACT_REFS = 8_192
+MAX_COMPACT_ORIGINAL_BYTES = 128 * 1024 * 1024
+MAX_PAYLOAD_UNITS_PER_BLOCK = 8
+# Schema version marking the shared-payload storage produced by compact().
+SCHEMA_VERSION_COMPACT = 3
 NAME_RE = re.compile(r'[A-Za-z0-9._-]{1,64}\Z')
 
 _RELOCATIONS_IN_PROGRESS = set()
@@ -108,6 +130,16 @@ class CutoverLimit(Exception):
         self.limit = limit
         super().__init__(
             f'cutover needs {needed} bytes of catch-up, limit is {limit}')
+
+
+class CompactionLimit(Exception):
+    """The compacted archive cannot fit inside ``max_file_bytes``."""
+
+    def __init__(self, size, limit):
+        self.size = size
+        self.limit = limit
+        super().__init__(
+            f'compacted archive needs {size} bytes, limit is {limit}')
 
 
 class ReadOnlyArchive(Exception):
@@ -172,6 +204,30 @@ class PackedStream:
                    'digest BLOB PRIMARY KEY, '
                    'length INTEGER NOT NULL, '
                    'packed BLOB NOT NULL)')
+        # The compacted (schema v3) physical layer.  Every payload unit is a
+        # real, independently damageable piece of persisted payload data:
+        # one BLOB row that one or more logical bodies depend on.
+        db.execute('CREATE TABLE IF NOT EXISTS payload_units ('
+                   'unit_id TEXT PRIMARY KEY, '
+                   'payload BLOB NOT NULL)')
+        # How one logical identity is reconstructed.  kind=0: plain zlib of the
+        # whole block (one unit).  kind=1: ``base XOR delta`` reconstructs the
+        # plaintext, where the base body is another committed identity and the
+        # delta blob is stored as its own unit.
+        db.execute('CREATE TABLE IF NOT EXISTS body_codings ('
+                   'digest BLOB NOT NULL, '
+                   'length INTEGER NOT NULL, '
+                   'kind INTEGER NOT NULL, '
+                   'base_digest BLOB, '
+                   'base_length INTEGER, '
+                   'PRIMARY KEY (digest, length))')
+        db.execute('CREATE TABLE IF NOT EXISTS body_units ('
+                   'digest BLOB NOT NULL, '
+                   'length INTEGER NOT NULL, '
+                   'unit_id TEXT NOT NULL, '
+                   'PRIMARY KEY (digest, length, unit_id))')
+        db.execute('CREATE INDEX IF NOT EXISTS body_units_unit '
+                   'ON body_units(unit_id)')
         db.execute('CREATE TABLE IF NOT EXISTS versions ('
                    'id INTEGER PRIMARY KEY, '
                    'name TEXT, '
@@ -336,16 +392,20 @@ class PackedStream:
                 if not data:
                     break
                 data = bytes(data)
-                digest = hashlib.sha256(data).digest()
-                db.execute(
-                    'INSERT INTO bodies(digest, length, packed) '
-                    'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
-                    'length=excluded.length, packed=excluded.packed',
-                    (digest, len(data), zlib.compress(data)))
+                if self._is_v3(db):
+                    length, digest, _unit = self._write_plain_body(db, data)
+                else:
+                    digest = hashlib.sha256(data).digest()
+                    length = len(data)
+                    db.execute(
+                        'INSERT INTO bodies(digest, length, packed) '
+                        'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
+                        'length=excluded.length, packed=excluded.packed',
+                        (digest, length, zlib.compress(data)))
                 db.execute(
                     'INSERT INTO version_blocks(version_id, number, length, '
                     'digest) VALUES (?, ?, ?, ?)',
-                    (version_id, number, len(data), digest))
+                    (version_id, number, length, digest))
                 total += len(data)
                 number += 1
                 if len(data) < self.block_size:
@@ -355,14 +415,22 @@ class PackedStream:
         return total
 
     # ------------------------------------------------------------------
-    # Verified block decoding
+    # Verified block decoding (two physical representations)
     # ------------------------------------------------------------------
+    # Schema v2: one self-contained zlib body per identity in ``bodies``.
+    # Schema v3 (compacted): shared payload units plus per-identity codings in
+    # ``payload_units``/``body_codings``/``body_units``; distinct logical
+    # identities may share physical bytes and one block may need a few units.
     @staticmethod
-    def _unpack(number, row, expected):
-        if row is None:
-            raise CorruptBlock(f'missing block {number}')
-        digest, packed = row
-        if not isinstance(digest, bytes) or not isinstance(packed, bytes):
+    def _is_v3(db):
+        row = db.execute(
+            'SELECT schema_version FROM meta WHERE id=1').fetchone()
+        return row is not None and row[0] >= SCHEMA_VERSION_COMPACT
+
+    @staticmethod
+    def _inflate_verify(packed, digest, expected, number):
+        """Inflate one zlib blob and verify exact length and SHA-256."""
+        if not isinstance(packed, bytes):
             raise CorruptBlock(f'invalid block {number}')
         inflater = zlib.decompressobj()
         try:
@@ -370,16 +438,126 @@ class PackedStream:
         except zlib.error as error:
             raise CorruptBlock(f'invalid block {number}') from error
         if (len(data) != expected or not inflater.eof or inflater.unused_data
+                or not isinstance(digest, bytes)
                 or hashlib.sha256(data).digest() != digest):
             raise CorruptBlock(f'invalid block {number}')
         return data
 
+    @classmethod
+    def _unpack(cls, number, row, expected):
+        """Verify a legacy ``bodies`` row (digest, packed) for ``expected``."""
+        if row is None:
+            raise CorruptBlock(f'missing block {number}')
+        digest, packed = row
+        return cls._inflate_verify(packed, digest, expected, number)
+
     def _load_block(self, db, number, commitment):
+        """Return the verified plaintext of one committed block identity.
+
+        Works for both the legacy per-block zlib layout and the compacted
+        shared-payload layout, verifying every physical unit the block really
+        needs.  Only this block's dependencies are touched.
+        """
         expected, digest = commitment
+        if self._is_v3(db):
+            return self._load_coded_block(db, number, digest, expected)
         row = db.execute('SELECT packed FROM bodies WHERE digest=?',
                          (digest,)).fetchone()
         return self._unpack(number, (digest, row[0]) if row else None,
                             expected)
+
+    def _fetch_payloads(self, db, unit_ids, number):
+        """Fetch payload unit blobs by id; any missing unit is corruption."""
+        payloads = {}
+        for unit_id in unit_ids:
+            row = db.execute(
+                'SELECT payload FROM payload_units WHERE unit_id=?',
+                (unit_id,)).fetchone()
+            if row is None:
+                raise CorruptBlock(
+                    f'missing payload unit {unit_id} for block {number}')
+            if not isinstance(row[0], bytes):
+                raise CorruptBlock(f'invalid payload unit {unit_id}')
+            payloads[unit_id] = row[0]
+        return payloads
+
+    def _load_coded_block(self, db, number, digest, expected, depth=0):
+        """Decode one compacted identity, recursively resolving its base."""
+        if depth > MAX_PAYLOAD_UNITS_PER_BLOCK:
+            raise CorruptBlock(f'coding chain too deep for block {number}')
+        coding = db.execute(
+            'SELECT kind, base_digest, base_length FROM body_codings '
+            'WHERE digest=? AND length=?', (digest, expected)).fetchone()
+        if coding is None:
+            raise CorruptBlock(f'missing block {number}')
+        kind, base_digest, base_length = coding
+        unit_rows = db.execute(
+            'SELECT unit_id FROM body_units WHERE digest=? AND length=?',
+            (digest, expected)).fetchall()
+        if not unit_rows:
+            raise CorruptBlock(f'missing block {number}')
+        unit_ids = [row[0] for row in unit_rows]
+        payloads = self._fetch_payloads(db, unit_ids, number)
+        if kind == 0:
+            # A solo coding owns exactly one zlib unit.
+            if len(unit_ids) != 1:
+                raise CorruptBlock(f'invalid block {number}')
+            return self._inflate_verify(
+                payloads[unit_ids[0]], digest, expected, number)
+        if kind == 1:
+            if (len(unit_ids) != 1 or not isinstance(base_digest, bytes)
+                    or not isinstance(base_length, int)
+                    or base_length != expected):
+                raise CorruptBlock(f'invalid block {number}')
+            base = self._load_coded_block(
+                db, number, base_digest, base_length, depth + 1)
+            delta_packed = payloads[unit_ids[0]]
+            inflater = zlib.decompressobj()
+            try:
+                delta = inflater.decompress(delta_packed, expected + 1)
+            except zlib.error as error:
+                raise CorruptBlock(f'invalid block {number}') from error
+            if (len(delta) != expected or not inflater.eof
+                    or inflater.unused_data):
+                raise CorruptBlock(f'invalid block {number}')
+            data = bytes(a ^ b for a, b in zip(base, delta))
+            if hashlib.sha256(data).digest() != digest:
+                raise CorruptBlock(f'invalid block {number}')
+            return data
+        raise CorruptBlock(f'invalid block {number}')
+
+    def _next_unit_id(self, db):
+        """Mint a unique ASCII payload-unit id inside this database."""
+        count = db.execute(
+            'SELECT COUNT(*) FROM payload_units').fetchone()[0]
+        return f'u{count + 1:08d}'
+
+    def _write_plain_body(self, db, data):
+        """Persist verified plaintext as a solo compacted identity.
+
+        Returns ``(length, digest, unit_id)``.  An existing healthy or damaged
+        identity keeps its primary key; the caller decides (e.g. in repair)
+        whether a fresh solo coding must replace it, so here a present identity
+        is left untouched and one of its units is returned.
+        """
+        digest = hashlib.sha256(data).digest()
+        length = len(data)
+        existing = db.execute(
+            'SELECT unit_id FROM body_units WHERE digest=? AND length=? '
+            'LIMIT 1', (digest, length)).fetchone()
+        if existing is not None:
+            return length, digest, existing[0]
+        unit_id = self._next_unit_id(db)
+        db.execute(
+            'INSERT INTO payload_units(unit_id, payload) VALUES (?, ?)',
+            (unit_id, zlib.compress(data)))
+        db.execute(
+            'INSERT INTO body_codings(digest, length, kind, base_digest, '
+            'base_length) VALUES (?, ?, 0, NULL, NULL)', (digest, length))
+        db.execute(
+            'INSERT INTO body_units(digest, length, unit_id) VALUES (?, ?, ?)',
+            (digest, length, unit_id))
+        return length, digest, unit_id
 
     # ------------------------------------------------------------------
     # Random read against the current version or a fixed view
@@ -542,12 +720,8 @@ class PackedStream:
                         if block_len > old_len:
                             raise ValueError(
                                 'expansion leaves bytes without edit coverage')
-                        row = conn.execute(
-                            'SELECT packed FROM bodies WHERE digest=?',
-                            (old_digest,)).fetchone()
-                        old_data = self._unpack(
-                            number, (old_digest, row[0]) if row else None,
-                            old_len)
+                        old_data = self._load_block(
+                            conn, number, (old_len, old_digest))
                         block_data = old_data[:block_len]
                     else:
                         buffer = bytearray(block_len)
@@ -592,24 +766,23 @@ class PackedStream:
                                     raise CorruptBlock(
                                         f'missing block {number}')
                                 old_len, old_digest = old_commitment
-                                row = conn.execute(
-                                    'SELECT packed FROM bodies WHERE digest=?',
-                                    (old_digest,)).fetchone()
-                                old_data = self._unpack(
-                                    number,
-                                    (old_digest, row[0]) if row else None,
-                                    old_len)
+                                old_data = self._load_block(
+                                    conn, number, (old_len, old_digest))
                             src_lo = abs_start - number * self.block_size
                             src_hi = abs_end - number * self.block_size
                             buffer[run_start:run_end] = old_data[src_lo:src_hi]
                         block_data = bytes(buffer)
 
-                    digest = hashlib.sha256(block_data).digest()
-                    conn.execute(
-                        'INSERT INTO bodies(digest, length, packed) '
-                        'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
-                        'length=excluded.length, packed=excluded.packed',
-                        (digest, block_len, zlib.compress(block_data)))
+                    if self._is_v3(conn):
+                        block_len, digest, _unit = self._write_plain_body(
+                            conn, block_data)
+                    else:
+                        digest = hashlib.sha256(block_data).digest()
+                        conn.execute(
+                            'INSERT INTO bodies(digest, length, packed) '
+                            'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
+                            'length=excluded.length, packed=excluded.packed',
+                            (digest, block_len, zlib.compress(block_data)))
                     new_blocks.append((number, block_len, digest))
 
                 final_ids = {
@@ -676,24 +849,341 @@ class PackedStream:
             if commitment is None or commitment[0] != digest:
                 raise ValueError(
                     'candidate does not match the committed block checksum')
-            row = db.execute(
-                'SELECT packed FROM bodies WHERE digest=?',
-                (digest,)).fetchone()
+            compacted = self._is_v3(db)
             healthy = False
-            if row is not None:
-                try:
-                    self._unpack(block, (digest, row[0]), expected)
-                    healthy = True
-                except CorruptBlock:
-                    healthy = False
+            try:
+                if compacted:
+                    self._load_coded_block(db, block, digest, expected)
+                else:
+                    row = db.execute(
+                        'SELECT packed FROM bodies WHERE digest=?',
+                        (digest,)).fetchone()
+                    self._unpack(
+                        block, (digest, row[0]) if row else None, expected)
+                healthy = True
+            except CorruptBlock:
+                healthy = False
             if healthy:
                 return False
-            db.execute(
-                'INSERT INTO bodies(digest, length, packed) '
-                'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
-                'length=excluded.length, packed=excluded.packed',
-                (digest, expected, zlib.compress(data)))
+            if compacted:
+                # Re-store this identity as a fresh self-contained solo unit.
+                # This works even when every other physical unit it used to
+                # share is gone: the candidate was validated against the
+                # original commitment, so no unverified content is trusted.
+                # Other identities' codings are never rewritten here.
+                db.execute(
+                    'DELETE FROM body_units WHERE digest=? AND length=?',
+                    (digest, expected))
+                db.execute(
+                    'DELETE FROM body_codings WHERE digest=? AND length=?',
+                    (digest, expected))
+                self._write_plain_body(db, data)
+            else:
+                db.execute(
+                    'INSERT INTO bodies(digest, length, packed) '
+                    'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
+                    'length=excluded.length, packed=excluded.packed',
+                    (digest, expected, zlib.compress(data)))
             return True
+
+    # ------------------------------------------------------------------
+    # Maintenance compaction with shared physical payload units
+    # ------------------------------------------------------------------
+    def compact(self, *, max_file_bytes):
+        """Rewrite the archive into a smaller shared-payload database.
+
+        Every current/held-view reference and every retained body is verified
+        against its original full-block length and SHA-256; bodies no version
+        references are dropped.  Similar but distinct blocks may share real
+        physical bytes through XOR-delta codings while keeping separate logical
+        commitments.  On success returns the actual byte size of the new SQLite
+        main file, which never exceeds ``max_file_bytes``; otherwise raises
+        ``CompactionLimit`` and leaves the original archive untouched.
+        """
+        if (type(max_file_bytes) is not int or type(max_file_bytes) is bool
+                or not COMPACT_MIN_BYTES <= max_file_bytes
+                <= COMPACT_MAX_BYTES):
+            raise ValueError(
+                'max_file_bytes must be an integer in [4 KiB, 256 MiB] '
+                '(booleans are not integers)')
+        if self._is_readonly():
+            raise ReadOnlyArchive(
+                'this archive already handed write access to a relocated copy')
+
+        source_path = os.path.abspath(self.path)
+        directory = os.path.dirname(source_path)
+        token = hashlib.sha256(os.urandom(16)).hexdigest()[:12]
+        tmp_path = os.path.join(
+            directory, f'.compact-{os.getpid()}-{token}.db')
+        tmp_sidecars = (tmp_path, tmp_path + '-journal', tmp_path + '-wal',
+                        tmp_path + '-shm')
+
+        def cleanup_tmp():
+            for path in tmp_sidecars:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
+
+        cleanup_tmp()
+        tmp_db = None
+        try:
+            # One read transaction pins the whole source state while the
+            # compacted copy is assembled in a separate database file.
+            with closing(sqlite3.connect(source_path, timeout=30)) as src:
+                src.execute('BEGIN')
+                current = src.execute(
+                    'SELECT id, size FROM versions '
+                    'WHERE is_current=1').fetchone()
+                if current is None:
+                    raise CorruptBlock('current version is missing')
+                held = src.execute(
+                    'SELECT id, name, size FROM versions '
+                    'WHERE name IS NOT NULL ORDER BY name ASC').fetchall()
+                order = [(current[0], None, current[1])] + [
+                    (vid, name, size) for vid, name, size in held]
+                versions_out = [(None, current[1], 1)] + [
+                    (name, size, 0) for _vid, name, size in held]
+
+                # Geometry + commitment validation, identical in spirit to the
+                # relocation/recovery full checks.
+                all_refs = 0
+                identities = {}
+                version_rows = []
+                for version_id, name, size in order:
+                    expected_count = (
+                        (size + self.block_size - 1) // self.block_size)
+                    block_rows = src.execute(
+                        'SELECT number, length, digest FROM version_blocks '
+                        'WHERE version_id=? ORDER BY number',
+                        (version_id,)).fetchall()
+                    by_number = {number: (length, digest)
+                                 for number, length, digest in block_rows}
+                    blocks = []
+                    for number in range(expected_count):
+                        commitment = by_number.get(number)
+                        if commitment is None:
+                            raise CorruptBlock(
+                                f'missing block commitment for version '
+                                f'{name or "<current>"} block {number}')
+                        length, digest = commitment
+                        expected_len = min(
+                            self.block_size, size - number * self.block_size)
+                        if length != expected_len:
+                            raise CorruptBlock(
+                                f'block {number} commitment length {length} '
+                                f'does not match geometry length '
+                                f'{expected_len}')
+                        if not isinstance(digest, bytes) or len(digest) != 32:
+                            raise CorruptBlock(
+                                f'block {number} has an invalid commitment '
+                                'digest')
+                        blocks.append((number, length, digest))
+                        identities[(length, digest)] = length
+                    all_refs += len(blocks)
+                    version_rows.append((version_id, blocks))
+                if all_refs > MAX_COMPACT_REFS:
+                    raise ValueError(
+                        f'compaction supports at most {MAX_COMPACT_REFS} '
+                        'logical block references')
+                if sum(identities.values()) > MAX_COMPACT_ORIGINAL_BYTES:
+                    raise ValueError(
+                        'compaction supports at most 128 MiB of distinct '
+                        'original body bytes')
+
+                # Verify every distinct identity against its real persisted
+                # body, using whichever physical representation the source has.
+                for length, digest in identities:
+                    self._load_block(src, 0, (length, digest))
+
+                # Group same-length full blocks by the SHA-256 of their shared
+                # leading prefix (three quarters of the block).  The prefix
+                # bytes are compared again before sharing, so a hash collision
+                # never merges different content.
+                prefix_len = max(1, (self.block_size * 3) // 4)
+                groups_by_prefix = {}
+                solo_keys = []
+                for (length, digest) in identities:
+                    if length != self.block_size:
+                        solo_keys.append((length, digest))
+                        continue
+                    plaintext = self._load_block(
+                        src, 0, (length, digest))
+                    prefix = plaintext[:prefix_len]
+                    groups_by_prefix.setdefault(
+                        hashlib.sha256(prefix).digest(), []).append(
+                        (length, digest, prefix))
+
+                tmp_db = sqlite3.connect(tmp_path)
+                tmp_db.execute('PRAGMA journal_mode=DELETE')
+                tmp_db.execute('PRAGMA synchronous=OFF')
+                tmp_db.execute('PRAGMA temp_store=MEMORY')
+                self._create_tables(tmp_db)
+                tmp_db.execute('BEGIN IMMEDIATE')
+                tmp_db.execute(
+                    'INSERT INTO meta(id, block_size, schema_version, '
+                    'readonly, relocate_in_progress) VALUES (1, ?, ?, 0, 0)',
+                    (self.block_size, SCHEMA_VERSION_COMPACT))
+
+                def write_solo(length, digest, plaintext):
+                    unit_id = self._next_unit_id(tmp_db)
+                    tmp_db.execute(
+                        'INSERT INTO payload_units(unit_id, payload) '
+                        'VALUES (?, ?)',
+                        (unit_id, zlib.compress(plaintext)))
+                    tmp_db.execute(
+                        'INSERT INTO body_codings(digest, length, kind, '
+                        'base_digest, base_length) '
+                        'VALUES (?, ?, 0, NULL, NULL)', (digest, length))
+                    tmp_db.execute(
+                        'INSERT INTO body_units(digest, length, unit_id) '
+                        'VALUES (?, ?, ?)', (digest, length, unit_id))
+                    return unit_id
+
+                def write_cluster(members):
+                    """members: list of (length, digest, prefix)."""
+                    leader_len, leader_digest, leader_prefix = members[0]
+                    leader = self._load_block(
+                        src, 0, (leader_len, leader_digest))
+                    # The leader is a self-contained solo identity; every other
+                    # member stores only ``member XOR leader`` as its unit.
+                    leader_unit = write_solo(
+                        leader_len, leader_digest, leader)
+                    for length, digest, prefix in members[1:]:
+                        if prefix != leader_prefix:  # hash collision guard
+                            plaintext = self._load_block(
+                                src, 0, (length, digest))
+                            write_solo(length, digest, plaintext)
+                            continue
+                        member = self._load_block(
+                            src, 0, (length, digest))
+                        delta = bytes(a ^ b for a, b in zip(leader, member))
+                        delta_packed = zlib.compress(delta)
+                        # Keep solo when the delta unit would not save bytes
+                        # versus a standalone zlib body.
+                        if len(delta_packed) >= len(
+                                zlib.compress(member)):
+                            write_solo(length, digest, member)
+                            continue
+                        delta_unit = self._next_unit_id(tmp_db)
+                        tmp_db.execute(
+                            'INSERT INTO payload_units(unit_id, payload) '
+                            'VALUES (?, ?)', (delta_unit, delta_packed))
+                        tmp_db.execute(
+                            'INSERT INTO body_codings(digest, length, kind, '
+                            'base_digest, base_length) VALUES (?, ?, 1, ?, ?)',
+                            (digest, length, leader_digest, leader_len))
+                        tmp_db.execute(
+                            'INSERT INTO body_units(digest, length, unit_id) '
+                            'VALUES (?, ?, ?)',
+                            (digest, length, delta_unit))
+                    return leader_unit
+
+                # Short tails and every other non-full block stay solo.
+                for length, digest in solo_keys:
+                    plaintext = self._load_block(src, 0, (length, digest))
+                    write_solo(length, digest, plaintext)
+
+                for bucket in groups_by_prefix.values():
+                    if len(bucket) == 1:
+                        length, digest, _prefix = bucket[0]
+                        plaintext = self._load_block(
+                            src, 0, (length, digest))
+                        write_solo(length, digest, plaintext)
+                    else:
+                        write_cluster(bucket)
+
+                # Recreate every version with exactly its old commitments.
+                for (name, size, is_current), (_version_id, blocks) in zip(
+                        versions_out, version_rows):
+                    target_id = tmp_db.execute(
+                        'INSERT INTO versions(name, size, is_current) '
+                        'VALUES (?, ?, ?)', (name, size, is_current)).lastrowid
+                    tmp_db.executemany(
+                        'INSERT INTO version_blocks(version_id, number, '
+                        'length, digest) VALUES (?, ?, ?, ?)',
+                        [(target_id, number, length, digest)
+                         for number, length, digest in blocks])
+
+                # The legacy table must not survive in a compacted database:
+                # all payload bytes live in payload_units.
+                tmp_db.execute('DROP TABLE IF EXISTS bodies')
+                tmp_db.execute('COMMIT')
+                tmp_db.execute('VACUUM')
+                tmp_db.close()
+                tmp_db = None
+            src.close()
+
+            final_size = os.path.getsize(tmp_path)
+            if final_size > max_file_bytes:
+                raise CompactionLimit(final_size, max_file_bytes)
+            os.replace(tmp_path, source_path)
+            return os.path.getsize(source_path)
+        finally:
+            if tmp_db is not None:
+                try:
+                    tmp_db.close()
+                except sqlite3.Error:
+                    pass
+            cleanup_tmp()
+
+    def payload_units(self, view, block):
+        """Return the distinct physical payload units one logical block needs.
+
+        Read-only fault-localisation: each returned id names a real,
+        independently damageable persisted payload unit.  Two logical blocks
+        may share a unit; damaging that unit's bytes fails exactly the blocks
+        depending on it.  View/block selection and error semantics follow
+        ``repair`` (a missing commitment raises ``CorruptBlock``).
+        """
+        if type(block) is not int or type(block) is bool or block < 0:
+            raise ValueError('block number must be a nonnegative integer')
+        with self._db() as db:
+            version_id, size = self._resolve_view(db, view)
+            block_count = (size + self.block_size - 1) // self.block_size
+            if block >= block_count:
+                raise ValueError('block number is outside the view length')
+            commitment = db.execute(
+                'SELECT length, digest FROM version_blocks '
+                'WHERE version_id=? AND number=?',
+                (version_id, block)).fetchone()
+            if commitment is None:
+                raise CorruptBlock(f'missing block {block}')
+            length, digest = commitment
+            if not self._is_v3(db):
+                # Legacy layout: one self-contained zlib body per identity.
+                row = db.execute(
+                    'SELECT 1 FROM bodies WHERE digest=?',
+                    (digest,)).fetchone()
+                if row is None:
+                    raise CorruptBlock(f'missing block {block}')
+                unit_id = 'legacy-' + digest.hex()
+                if not 1 <= len(unit_id) <= 128:  # pragma: no cover - 39 chars
+                    raise CorruptBlock(f'invalid block {block}')
+                return (unit_id,)
+            return tuple(sorted(self._collect_units(db, digest, length, set())))
+
+    def _collect_units(self, db, digest, length, seen):
+        key = (digest, length)
+        if key in seen:
+            return set()
+        seen.add(key)
+        coding = db.execute(
+            'SELECT kind, base_digest, base_length FROM body_codings '
+            'WHERE digest=? AND length=?', key).fetchone()
+        if coding is None:
+            raise CorruptBlock('missing block coding metadata')
+        kind, base_digest, base_length = coding
+        rows = db.execute(
+            'SELECT unit_id FROM body_units WHERE digest=? AND length=?',
+            key).fetchall()
+        if not rows:
+            raise CorruptBlock('missing block payload units')
+        units = {row[0] for row in rows}
+        if kind == 1:
+            units.update(self._collect_units(
+                db, base_digest, base_length, seen))
+        return units
 
     # ------------------------------------------------------------------
     # Relocation to a new archive file
@@ -790,12 +1280,8 @@ class PackedStream:
             return
         with closing(sqlite3.connect(self.path, timeout=2)) as db:
             for length, digest in pending:
-                row = db.execute(
-                    'SELECT packed FROM bodies WHERE digest=?',
-                    (digest,)).fetchone()
                 try:
-                    self._unpack(0, (digest, row[0]) if row else None,
-                                 length)
+                    self._load_block(db, 0, (length, digest))
                 except CorruptBlock:
                     continue
                 health[(length, digest)] = True
@@ -1125,12 +1611,8 @@ class PackedStream:
 
     def _relocate_read_body(self, db, number, length, digest):
         """Return verified plaintext, or None for a missing/corrupt body."""
-        row = db.execute('SELECT packed FROM bodies WHERE digest=?',
-                         (digest,)).fetchone()
-        if row is None:
-            return None
         try:
-            return self._unpack(number, (digest, row[0]), length)
+            return self._load_block(db, number, (length, digest))
         except CorruptBlock:
             return None
 
@@ -1410,10 +1892,7 @@ class PackedStream:
         """Verify every distinct committed body against length + SHA-256."""
         for version in descriptor['versions']:
             for number, length, digest in version['blocks']:
-                row = db.execute(
-                    'SELECT packed FROM bodies WHERE digest=?',
-                    (digest,)).fetchone()
-                self._unpack(number, (digest, row[0]) if row else None, length)
+                self._load_block(db, number, (length, digest))
 
     @staticmethod
     def _xor_shards(payload):
@@ -1608,12 +2087,8 @@ class PackedStream:
                         break  # later groups are at least as large
                     payload_chunks = []
                     for length, digest in group:
-                        row = db.execute(
-                            'SELECT packed FROM bodies WHERE digest=?',
-                            (digest,)).fetchone()
                         payload_chunks.append(
-                            self._unpack(0, (digest, row[0]) if row else None,
-                                         length))
+                            self._load_block(db, 0, (length, digest)))
                     payload = b''.join(payload_chunks)
                     shards = self._xor_shards(payload)
                     for slot, handle in enumerate(handles):
@@ -1833,13 +2308,8 @@ class PackedStream:
                     key = (length, digest)
                     if key in {item[0] for item in pending}:
                         continue
-                    row = db.execute(
-                        'SELECT packed FROM bodies WHERE digest=?',
-                        (digest,)).fetchone()
                     try:
-                        self._unpack(number,
-                                     (digest, row[0]) if row else None,
-                                     length)
+                        self._load_block(db, number, (length, digest))
                     except CorruptBlock:
                         pending.append((key, number))
         if not pending:
@@ -1909,12 +2379,22 @@ class PackedStream:
                 raise ReadOnlyArchive(
                     'this archive already handed write access to a '
                     'relocated copy')
+            compacted = self._is_v3(db)
             for length, digest, data in repairs:
-                db.execute(
-                    'INSERT INTO bodies(digest, length, packed) '
-                    'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
-                    'length=excluded.length, packed=excluded.packed',
-                    (digest, length, zlib.compress(data)))
+                if compacted:
+                    db.execute(
+                        'DELETE FROM body_units WHERE digest=? AND length=?',
+                        (digest, length))
+                    db.execute(
+                        'DELETE FROM body_codings WHERE digest=? AND length=?',
+                        (digest, length))
+                    self._write_plain_body(db, data)
+                else:
+                    db.execute(
+                        'INSERT INTO bodies(digest, length, packed) '
+                        'VALUES (?, ?, ?) ON CONFLICT(digest) DO UPDATE SET '
+                        'length=excluded.length, packed=excluded.packed',
+                        (digest, length, zlib.compress(data)))
         return len(repairs)
 
     @staticmethod
@@ -2192,30 +2672,13 @@ class PackedStream:
                         '128 MiB of original bytes')
 
                 # Verify every distinct touched block against the archive's
-                # original full-block commitments, and copy the healthy
-                # compressed bodies into the private snapshot.  Missing
-                # commitments, missing bodies and checksum failures all make
-                # every request intersecting that block ineligible.
-                healthy_digests = set()
-                bad_blocks = set()
-                for number in sorted(requested_blocks):
-                    commitment = commitments[number]
-                    if commitment is None:
-                        bad_blocks.add(number)
-                        continue
-                    block_len, digest = commitment
-                    row = db.execute(
-                        'SELECT packed FROM bodies WHERE digest=?',
-                        (digest,)).fetchone()
-                    try:
-                        self._unpack(
-                            number, (digest, row[0]) if row else None,
-                            block_len)
-                    except CorruptBlock:
-                        bad_blocks.add(number)
-                    else:
-                        healthy_digests.add((block_len, digest))
-
+                # original full-block commitments, and copy the healthy bodies
+                # (re-stored as self-contained zlib blobs) into the private
+                # snapshot.  Missing commitments, missing payload units and
+                # checksum failures all make every intersecting request
+                # ineligible.  Both physical representations decode through
+                # the same verified loader, so the snapshot stays independent
+                # of the source layout.
                 snapshot = sqlite3.connect(snapshot_path)
                 snapshot.execute('PRAGMA journal_mode=DELETE')
                 snapshot.execute('PRAGMA synchronous=OFF')
@@ -2233,14 +2696,25 @@ class PackedStream:
                     [(number, commitment[0], commitment[1])
                      for number, commitment in commitments.items()
                      if commitment is not None])
-                for block_len, digest in sorted(healthy_digests):
-                    packed = db.execute(
-                        'SELECT packed FROM bodies WHERE digest=?',
-                        (digest,)).fetchone()[0]
+                healthy_digests = set()
+                bad_blocks = set()
+                for number in sorted(requested_blocks):
+                    commitment = commitments[number]
+                    if commitment is None:
+                        bad_blocks.add(number)
+                        continue
+                    block_len, digest = commitment
+                    try:
+                        plaintext = self._load_block(
+                            db, number, (block_len, digest))
+                    except CorruptBlock:
+                        bad_blocks.add(number)
+                        continue
+                    healthy_digests.add((block_len, digest))
                     snapshot.execute(
-                        'INSERT INTO snapshot_bodies(digest, length, '
-                        'packed) VALUES (?, ?, ?)',
-                        (digest, block_len, packed))
+                        'INSERT OR IGNORE INTO snapshot_bodies(digest, '
+                        'length, packed) VALUES (?, ?, ?)',
+                        (digest, block_len, zlib.compress(plaintext)))
                 snapshot.execute('COMMIT')
                 snapshot.execute('VACUUM')
             # The archive read transaction is now closed; archive writes may

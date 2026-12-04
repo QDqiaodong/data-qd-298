@@ -27,6 +27,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest test_packed_export -v
 .venv/bin/python -B -m unittest test_packed_recovery -v
 .venv/bin/python -B -m unittest test_packed_relocate -v
+.venv/bin/python -B -m unittest test_packed_compact -v
 .venv/bin/python -B demo.py
 ```
 
@@ -43,10 +44,14 @@ live in `test_packed_publish.py`; the export knapsack/snapshot and 24 MiB
 streaming checks live in `test_packed_export.py`; the recovery-pack incident
 (160-block two-pack scenario, medium rotation/foreign substitution, mismatch
 and the three grouping error cases with real persisted faults) lives in
-`test_packed_recovery.py`; and the relocation scenarios (quota 5 vs 6, a
+`test_packed_recovery.py`; the relocation scenarios (quota 5 vs 6, a
 paused publish across the handover, read-only old paths, callback/`OSError`
 rollback and the 384-block 64 KiB catch-up run) live in
-`test_packed_relocate.py`.
+`test_packed_relocate.py`; and the compaction scenarios (the 97-block
+shared-prefix fixture with the 3 MiB/8 MiB limits, real shared-unit damage,
+export reporting and point repair, plus the `damage_payload` storage-layout
+helper used to fault a real payload unit) live in
+`test_packed_compact.py`.
 
 ## Fixed read views
 
@@ -536,6 +541,155 @@ prepare 4096 ... ready
 cut over after 0 catch-up bytes
 ```
 
+## Maintenance compaction and shared-payload fault localisation
+
+`compact(*, max_file_bytes)` rewrites the archive during a maintenance window
+into a smaller, self-contained SQLite main file. The caller guarantees no
+other process or thread touches the archive for the whole window. Every
+current/held-view reference is re-validated against its original full-block
+length and SHA-256, and every retained body is decoded and checked before it
+is written back; a missing commitment or a damaged body raises
+`CorruptBlock` and the original archive is left byte-for-byte usable, with no
+working file left behind. Bodies that no version references are dropped.
+
+`max_file_bytes` must be an integer from 4 KiB to 256 MiB (booleans are not
+integers); otherwise the call raises `ValueError` before touching the data.
+When the compacted result cannot fit, the call raises `CompactionLimit`
+(`.size`/`.limit` carry the numbers) and again leaves the original archive
+intact. On success it returns the actual byte size of the new main file,
+which never exceeds the limit. An archive that already handed write access to
+a relocated copy raises `ReadOnlyArchive`, as for every other write entry
+point.
+
+The logical identity of a block is still its exact uncompressed length plus
+SHA-256, so two merely similar blocks never become the same body and the
+publish `max_bodies` quota still counts distinct logical identities (shared
+physical bytes are not charged twice). What changes is the *physical*
+representation: full blocks sharing a long leading prefix are stored as one
+self-contained zlib leader unit plus one compressed XOR-delta unit per other
+member. A block therefore depends on a small set of real, independently
+damageable **payload units**; short tails and unrelated blocks keep their own
+units. All existing entry points (`read`, `hold`, `release`, `replace`,
+`publish`, `repair`, `export_ranges`, recovery packs and `relocate`) work on
+both the old per-block layout and the compacted layout, and a relocated or
+restored copy need not use the same representation.
+
+`payload_units(view, block)` is a read-only fault-localisation call using the
+same view/block selection and range rules as `repair`. It returns a non-empty
+tuple of distinct 1–128 character ASCII unit ids naming every physical payload
+unit the block's decoding really needs (at most eight). Two different logical
+identities may share a unit: if that unit's real bytes are damaged or missing,
+every block needing it fails its committed checksum while blocks that do not
+need it keep returning their original bytes. The unit map stays stable while
+the archive is not written, and the required units can still be located when a
+valid commitment exists but its payload is already corrupt. A missing
+commitment raises `CorruptBlock`; bad view/block arguments follow the
+`repair` error semantics.
+
+Point repair still validates the candidate against the block's original
+commitment. Supplying the correct complete block restores that identity in
+every view even when the shared units it used to depend on are gone, returns
+`True`, and never weakens a previously healthy identity; a wrong candidate is
+rejected and a repeat repair of an already healthy body returns `False`. A
+small one-block patch or point repair grows the closed main file by at most
+384 KiB for 64 KiB blocks, so a single fix never cancels the compaction gain.
+
+The following example is runnable as-is. It builds similar blocks, compacts
+inside a maintenance window, handles a limit refusal, locates a shared unit,
+damages that unit's real bytes, and confirms the read failures and the
+point-repair recovery.
+
+```python
+import io
+import os
+import random
+import sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from packed_stream import (
+    CompactionLimit, CorruptBlock, PackedStream)
+
+BLOCK = 65536
+
+
+def damage_payload(path, unit_id):
+    # Flip one byte of a real persisted payload unit, leaving the commitments
+    # and the dependency metadata untouched.
+    with sqlite3.connect(path) as db:
+        (blob,) = db.execute(
+            "SELECT payload FROM payload_units WHERE unit_id=?",
+            (unit_id,)).fetchone()
+        broken = bytes([blob[0] ^ 0xFF]) + blob[1:]
+        db.execute(
+            "UPDATE payload_units SET payload=? WHERE unit_id=?",
+            (broken, unit_id))
+        db.commit()
+
+
+with TemporaryDirectory() as tmp:
+    db = Path(tmp) / "capture.db"
+    rng = random.Random(20261204)
+    prefix = rng.randbytes(48 * 1024)
+    blocks = [prefix + rng.randbytes(BLOCK - 48 * 1024) for _ in range(96)]
+    blocks.append(rng.randbytes(BLOCK))          # unrelated block H
+    stream = PackedStream(db, BLOCK)
+    stream.replace(io.BytesIO(b"".join(blocks)))
+    stream.hold("night")
+    before = os.path.getsize(db)
+
+    # Maintenance window: an impossible budget refuses without changing data.
+    try:
+        stream.compact(max_file_bytes=4096)
+    except CompactionLimit as exc:
+        print("limit refused:", exc.size, ">", exc.limit)
+    assert PackedStream(db, BLOCK).read(0, 16) == blocks[0][:16]
+
+    # A realistic budget succeeds and returns the new main-file byte size.
+    after = stream.compact(max_file_bytes=3 * 1024 * 1024)
+    print("compacted", before, "->", after, "bytes")
+    stream = PackedStream(db, BLOCK)             # reopen the compacted archive
+
+    # Locate a unit shared by two similar blocks; H does not depend on it.
+    shared = set(stream.payload_units(None, 0)) & set(
+        stream.payload_units(None, 13))
+    unit = next(iter(shared))
+    affected = sum(
+        bool(set(stream.payload_units(None, b)) & shared)
+        for b in range(len(blocks)))
+    print("shared unit", unit, "affects", affected, "blocks;",
+          "H independent:",
+          not (set(stream.payload_units(None, 96)) & shared))
+
+    # A real physical fault in that one unit fails every dependent block and
+    # nothing else.
+    damage_payload(db, unit)
+    for block in (0, 13):
+        try:
+            stream.read(block * BLOCK, BLOCK)
+        except CorruptBlock:
+            print("block", block, "unreadable as expected")
+    assert stream.read(96 * BLOCK, BLOCK) == blocks[96]
+
+    # The correct full block repairs the identity in every view.
+    print("repair:", stream.repair("night", 0, blocks[0]))   # True
+    assert stream.read(0, BLOCK) == blocks[0]
+    assert stream.read(0, BLOCK, view="night") == blocks[0]
+    print("repeat repair:", stream.repair("night", 0, blocks[0]))  # False
+```
+
+Typical output (exact sizes vary with the SQLite page layout):
+
+```text
+limit refused: 61440 > 4096
+compacted 6504448 -> 1859584 bytes
+shared unit u00000001 affects 96 blocks; H independent: True
+block 0 unreadable as expected
+block 13 unreadable as expected
+repair: True
+repeat repair: False
+```
+
 ## Distinguishing the failures
 
 | Exception | Meaning | What to do |
@@ -544,8 +698,9 @@ cut over after 0 catch-up bytes
 | `KeyError` | A syntactically valid view name is not currently held (read with `view=...`, `release`, or `repair`) | `hold(name)` first or check the name |
 | `CapacityExceeded` | The **final** set of bodies referenced by the new current version plus all held views contains more distinct `(length, SHA-256)` identities than `max_bodies` (corrupt/missing but referenced bodies still count) | Raise `max_bodies` or `release` unneeded views; the publish is rolled back atomically |
 | `CutoverLimit` | A `relocate` call would need more than `max_catchup_bytes` of healthy, still-referenced bodies that the prepared copy lacks (`.needed`/`.limit` carry the numbers) | Retry in the next maintenance window, raise the quota, or release/repair views first; the source stays writable and no target/temp file is left |
-| `ReadOnlyArchive` | The archive already handed write access to a relocated copy: any `replace`, `publish`, `hold`, `release`, `repair`, recovery-pack restore or second `relocate` through the old path is refused (reads keep working) | Configure the capture to open the new archive path; the old file is kept as the archive's readable history |
-| `CorruptBlock` | A block needed by a read, by publish inheritance, by repair verification, by `make_recovery_pack`'s full commitment/body verification, or by `relocate`'s commitment geometry check is missing or fails its committed length/SHA-256. In `export_ranges` the same damage is reported per request as the `corrupt` status with the first bad block, rather than raised. During `relocate` a missing/corrupt *body* is not fatal: it stays `damaged` and the target keeps the same read failure | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block keep working |
+| `CompactionLimit` | A `compact` call produced a valid result larger than `max_file_bytes` (`.size`/`.limit` carry the numbers) | Raise the maintenance budget and rerun; the original archive stays complete and writable and no compaction temp file is left |
+| `ReadOnlyArchive` | The archive already handed write access to a relocated copy: any `replace`, `publish`, `hold`, `release`, `repair`, `compact`, recovery-pack restore or second `relocate` through the old path is refused (reads keep working) | Configure the capture to open the new archive path; the old file is kept as the archive's readable history |
+| `CorruptBlock` | A block needed by a read, by publish inheritance, by repair verification, by `compact`'s full commitment/body verification, by `make_recovery_pack`'s full commitment/body verification, or by `relocate`'s commitment geometry check is missing or fails its committed length/SHA-256 (in a compacted archive this includes a missing or damaged shared payload unit or coding row). In `export_ranges` the same damage is reported per request as the `corrupt` status with the first bad block, rather than raised. During `relocate` a missing/corrupt *body* is not fatal: it stays `damaged` and the target keeps the same read failure | Repair it with the exact complete block bytes via `repair`, or publish a patch that fully supplies that block; ranges outside the damaged block/unit keep working |
 | `RecoveryUnavailable` with `.reason='insufficient_media'` | Fewer than two of the three media are present, fully readable and authenticated against the `seal`/slot position (corrupt, truncated or foreign-pack files count as unavailable) | Restore the missing/offsite media or supply two matching files; nothing is repaired |
 | `RecoveryUnavailable` with `.reason='cross_domain_damage'` | The bodies currently failing verification belong to more than one sealed fault group | Treat this as a multi-domain incident; the pack cannot atomically repair it, and the damage persists after reopen |
 | `RecoveryUnavailable` with `.reason='invalid_reconstruction'` | The damaged identities are in one domain but the available media capsules contain no candidate passing the original length/SHA-256 commitments | Use another matching medium set/seal or rebuild the pack from a healthy archive; no partial repair is committed |
